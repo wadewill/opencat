@@ -2421,10 +2421,12 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "csv",
+ "dirs",
  "dlopen2",
  "dlopen2_derive",
  "mysql-common-derive",
  "mysql_async",
+ "ring",
  "serde",
  "serde_json",
  "subprocess",
