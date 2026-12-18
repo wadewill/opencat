@@ -1,0 +1,902 @@
+import {
+  ChevronDown,
+  ChevronRight,
+  Columns3,
+  Copy,
+  Database,
+  Edit3,
+  FileCode2,
+  FolderPlus,
+  Loader2,
+  Plug,
+  Plus,
+  RefreshCw,
+  Search,
+  Server,
+  Table2,
+  Terminal,
+  Trash2,
+  Unplug,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import { ipc } from "../../api/client";
+import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
+import { Modal } from "../../components/ui/Modal";
+import { Button } from "../../components/ui/Button";
+import { reportIpcError, useAppStore } from "../../stores/useAppStore";
+import { useConnectionStore } from "../../stores/useConnectionStore";
+import { useTabStore } from "../../stores/useTabStore";
+import type { ConnectionSummary, DatabaseInfo } from "../../types/ipc";
+import { cn, formatNumber } from "../../lib/utils";
+import { ConnectionModal, type ConnectionModalMode } from "../connections/ConnectionModal";
+
+interface MenuState {
+  x: number;
+  y: number;
+  kind: "connection" | "database" | "table" | "view" | "routine";
+  connectionId: string;
+  database?: string;
+  name?: string;
+}
+
+interface MenuItem {
+  label: string;
+  icon?: React.ReactNode;
+  action: () => void;
+  danger?: boolean;
+  dividerBefore?: boolean;
+}
+
+interface ObjectExplorerProps {
+  onCreateTable: (connectionId: string, database: string) => void;
+}
+
+const MENU_WIDTH = 208;
+
+export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
+  const connections = useConnectionStore((state) => state.connections);
+  const statuses = useConnectionStore((state) => state.statuses);
+  const expanded = useConnectionStore((state) => state.expandedNodes);
+  const caches = useConnectionStore((state) => state.caches);
+  const filterQuery = useConnectionStore((state) => state.filterQuery);
+  const setFilterQuery = useConnectionStore((state) => state.setFilterQuery);
+  const setExpanded = useConnectionStore((state) => state.setExpanded);
+  const selectedConnectionId = useConnectionStore((state) => state.selectedConnectionId);
+  const setStatus = useConnectionStore((state) => state.setStatus);
+  const setConnections = useConnectionStore((state) => state.setConnections);
+  const removeConnection = useConnectionStore((state) => state.removeConnection);
+  const invalidateConnection = useConnectionStore((state) => state.invalidateConnection);
+  const invalidateSchema = useConnectionStore((state) => state.invalidateSchema);
+
+  const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [connectionModal, setConnectionModal] = useState<{ open: boolean; mode: ConnectionModalMode; connection: ConnectionSummary | null }>({
+    open: false,
+    mode: "create",
+    connection: null,
+  });
+  const [createDbTarget, setCreateDbTarget] = useState<string | null>(null);
+  const [createDbName, setCreateDbName] = useState("");
+  const [createDbCharset, setCreateDbCharset] = useState("utf8mb4");
+  const [creatingDb, setCreatingDb] = useState(false);
+  const [dropTarget, setDropTarget] = useState<{ kind: "database" | "table" | "view"; connectionId: string; database: string; table?: string; name: string } | null>(null);
+  const [dropConfirmText, setDropConfirmText] = useState("");
+  const [dropping, setDropping] = useState(false);
+
+  const markLoading = useCallback((key: string, value: boolean) => {
+    setLoadingKeys((previous) => {
+      const next = new Set(previous);
+      if (value) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
+  const loadDatabases = useCallback(
+    async (connectionId: string): Promise<void> => {
+      const key = `db:${connectionId}`;
+      markLoading(key, true);
+      try {
+        const databases = await ipc.listDatabases({ connectionId });
+        useConnectionStore.getState().setDatabases(connectionId, databases);
+      } catch (error: unknown) {
+        reportIpcError(error, "加载数据库列表失败");
+      } finally {
+        markLoading(key, false);
+      }
+    },
+    [markLoading],
+  );
+
+  const loadDatabaseObjects = useCallback(
+    async (connectionId: string, database: string): Promise<void> => {
+      const key = `schema:${connectionId}:${database}`;
+      markLoading(key, true);
+      try {
+        const [tables, views, routines] = await Promise.all([
+          ipc.listTables({ connectionId, schema: database }),
+          ipc.listViews({ connectionId, schema: database }),
+          ipc.listRoutines({ connectionId, schema: database }),
+        ]);
+        const store = useConnectionStore.getState();
+        store.setTables(connectionId, database, tables);
+        store.setViews(connectionId, database, views);
+        store.setRoutines(connectionId, database, routines);
+      } catch (error: unknown) {
+        reportIpcError(error, "加载数据库对象失败");
+      } finally {
+        markLoading(key, false);
+      }
+    },
+    [markLoading],
+  );
+
+  const connect = useCallback(
+    async (connectionId: string, expandAfter = false): Promise<void> => {
+      setStatus(connectionId, "connecting");
+      try {
+        const status = await ipc.connectConnection({ connectionId });
+        setStatus(connectionId, status);
+        useAppStore.getState().pushToast({ kind: "success", title: "连接成功", message: connectionId });
+        await loadDatabases(connectionId);
+        if (expandAfter) setExpanded(`conn:${connectionId}`, true);
+      } catch (error: unknown) {
+        setStatus(connectionId, "error");
+        reportIpcError(error, "连接失败");
+      }
+    },
+    [loadDatabases, setExpanded, setStatus],
+  );
+
+  const disconnect = useCallback(
+    async (connectionId: string): Promise<void> => {
+      try {
+        await ipc.disconnectConnection({ connectionId });
+        setStatus(connectionId, "disconnected");
+        invalidateConnection(connectionId);
+      } catch (error: unknown) {
+        reportIpcError(error, "断开连接失败");
+      }
+    },
+    [invalidateConnection, setStatus],
+  );
+
+  const toggleConnection = useCallback(
+    async (connectionId: string, forceConnect = false): Promise<void> => {
+      const status = useConnectionStore.getState().statuses[connectionId] ?? "disconnected";
+      if (status === "connected" && !forceConnect) {
+        await disconnect(connectionId);
+        return;
+      }
+      await connect(connectionId, true);
+    },
+    [connect, disconnect],
+  );
+
+  const toggleConnectionNode = useCallback(
+    async (connectionId: string): Promise<void> => {
+      const key = `conn:${connectionId}`;
+      const isOpen = Boolean(useConnectionStore.getState().expandedNodes[key]);
+      if (isOpen) {
+        setExpanded(key, false);
+        return;
+      }
+      const status = useConnectionStore.getState().statuses[connectionId] ?? "disconnected";
+      if (status !== "connected") {
+        await connect(connectionId, true);
+      } else {
+        setExpanded(key, true);
+        if (!useConnectionStore.getState().caches[connectionId]?.databases) {
+          await loadDatabases(connectionId);
+        }
+      }
+    },
+    [connect, loadDatabases, setExpanded],
+  );
+
+  const toggleDatabaseNode = useCallback(
+    async (connectionId: string, database: string): Promise<void> => {
+      const key = `db:${connectionId}:${database}`;
+      const isOpen = Boolean(useConnectionStore.getState().expandedNodes[key]);
+      if (isOpen) {
+        setExpanded(key, false);
+        return;
+      }
+      setExpanded(key, true);
+      const cache = useConnectionStore.getState().caches[connectionId];
+      if (!cache?.tables[database]) {
+        await loadDatabaseObjects(connectionId, database);
+      }
+    },
+    [loadDatabaseObjects, setExpanded],
+  );
+
+  const openQuery = useCallback((connectionId: string, database: string | null, sql?: string): void => {
+    useTabStore.getState().openQuery({ connectionId, database, sql });
+  }, []);
+
+  const handleRefreshConnection = useCallback(
+    async (connectionId: string): Promise<void> => {
+      invalidateConnection(connectionId);
+      const status = useConnectionStore.getState().statuses[connectionId] ?? "disconnected";
+      if (status === "connected") {
+        await loadDatabases(connectionId);
+        const cache = useConnectionStore.getState().caches[connectionId];
+        if (cache?.databases) {
+          for (const database of cache.databases) {
+            if (useConnectionStore.getState().expandedNodes[`db:${connectionId}:${database.name}`]) {
+              await loadDatabaseObjects(connectionId, database.name);
+            }
+          }
+        }
+      }
+    },
+    [invalidateConnection, loadDatabaseObjects, loadDatabases],
+  );
+
+  const handleRefreshSchema = useCallback(
+    async (connectionId: string, database: string): Promise<void> => {
+      await loadDatabaseObjects(connectionId, database);
+    },
+    [loadDatabaseObjects],
+  );
+
+  const handleCopy = (text: string, label = "已复制"): void => {
+    void navigator.clipboard?.writeText(text);
+    useAppStore.getState().pushToast({ kind: "success", title: label, message: text.slice(0, 90) });
+  };
+
+  const copyCreateDdl = async (connectionId: string, database: string, table: string): Promise<void> => {
+    try {
+      const structure = await ipc.getTableStructure({ connectionId, schema: database, table });
+      const ddl = structure.createStatement ?? `-- ${database}.${table} 无 DDL`;
+      handleCopy(ddl, "建表 DDL 已复制");
+    } catch (error: unknown) {
+      reportIpcError(error, "读取建表 DDL 失败");
+    }
+  };
+
+  const handleCreateDatabase = async (): Promise<void> => {
+    if (!createDbTarget || !createDbName.trim()) return;
+    setCreatingDb(true);
+    try {
+      const database = await ipc.createDatabase({
+        connectionId: createDbTarget,
+        name: createDbName.trim(),
+        charset: createDbCharset,
+        collation: `${createDbCharset}_0900_ai_ci`,
+      });
+      await loadDatabases(createDbTarget);
+      useAppStore.getState().pushToast({ kind: "success", title: "数据库已创建", message: database.name });
+      setCreateDbTarget(null);
+      setCreateDbName("");
+    } catch (error: unknown) {
+      reportIpcError(error, "创建数据库失败");
+    } finally {
+      setCreatingDb(false);
+    }
+  };
+
+  const handleDrop = async (): Promise<void> => {
+    if (!dropTarget) return;
+    setDropping(true);
+    try {
+      if (dropTarget.kind === "database") {
+        await ipc.dropDatabase({ connectionId: dropTarget.connectionId, database: dropTarget.database });
+        useConnectionStore.getState().invalidateConnection(dropTarget.connectionId);
+        await loadDatabases(dropTarget.connectionId);
+      } else {
+        await ipc.dropTable({ connectionId: dropTarget.connectionId, schema: dropTarget.database, table: dropTarget.table ?? dropTarget.name });
+        invalidateSchema(dropTarget.connectionId, dropTarget.database);
+        await loadDatabaseObjects(dropTarget.connectionId, dropTarget.database);
+      }
+      useAppStore.getState().pushToast({ kind: "success", title: "已删除", message: dropTarget.name });
+      setDropTarget(null);
+      setDropConfirmText("");
+    } catch (error: unknown) {
+      reportIpcError(error, "删除失败");
+    } finally {
+      setDropping(false);
+    }
+  };
+
+  const openMenu = (event: React.MouseEvent, state: Omit<MenuState, "x" | "y">): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    const estimatedHeight =
+      state.kind === "connection"
+        ? 290
+        : state.kind === "database"
+          ? 190
+          : state.kind === "table"
+            ? 280
+            : 170;
+    const x = Math.min(event.clientX, Math.max(8, window.innerWidth - MENU_WIDTH - 8));
+    const y = Math.min(event.clientY, Math.max(8, window.innerHeight - estimatedHeight - 8));
+    setMenu({ ...state, x, y });
+  };
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = (): void => setMenu(null);
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") close();
+    };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menu]);
+
+  const filteredConnections = useMemo(() => {
+    const query = filterQuery.trim().toLowerCase();
+    if (!query) return connections;
+    return connections.filter((connection) => {
+      if (`${connection.name} ${connection.host} ${connection.username}`.toLowerCase().includes(query)) return true;
+      const cache = caches[connection.id];
+      if (!cache) return false;
+      const databaseMatches = cache.databases?.some((database) => database.name.toLowerCase().includes(query));
+      if (databaseMatches) return true;
+      return Object.values(cache.tables).some((tables) => tables.some((table) => table.name.toLowerCase().includes(query)));
+    });
+  }, [caches, connections, filterQuery]);
+
+  const menuItems: MenuItem[] = useMemo(() => {
+    if (!menu) return [];
+    const { kind, connectionId, database, name } = menu;
+    const connection = connections.find((item) => item.id === connectionId);
+    const isConnected = (statuses[connectionId] ?? "disconnected") === "connected";
+    if (kind === "connection") {
+      return [
+        {
+          label: isConnected ? "断开连接" : "连接",
+          icon: isConnected ? <Unplug size={13} /> : <Plug size={13} />,
+          action: () => void toggleConnection(connectionId),
+        },
+        { label: "编辑连接", icon: <Edit3 size={13} />, action: () => {
+          if (connection) setConnectionModal({ open: true, mode: "edit", connection });
+        } },
+        { label: "复制连接", icon: <Copy size={13} />, action: () => {
+          if (connection) setConnectionModal({ open: true, mode: "duplicate", connection });
+        } },
+        { label: "新建数据库", icon: <FolderPlus size={13} />, action: () => setCreateDbTarget(connectionId) },
+        { label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, connection?.database ?? null) },
+        { label: "刷新", icon: <RefreshCw size={13} />, action: () => void handleRefreshConnection(connectionId) },
+        {
+          label: "删除连接",
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          action: () => {
+            void ipc.deleteConnection({ id: connectionId }).then(async () => {
+              removeConnection(connectionId);
+              useTabStore.getState().closeTabsForConnection(connectionId);
+              const list = await ipc.listConnections();
+              setConnections(list);
+              useAppStore.getState().pushToast({ kind: "success", title: "连接已删除", message: connection?.name });
+            }).catch((error: unknown) => reportIpcError(error, "删除连接失败"));
+          },
+        },
+      ];
+    }
+    if (kind === "database") {
+      return [
+        { label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, database ?? null) },
+        { label: "新建表", icon: <Plus size={13} />, action: () => onCreateTable(connectionId, database ?? "") },
+        { label: "刷新", icon: <RefreshCw size={13} />, action: () => void handleRefreshSchema(connectionId, database ?? "") },
+        {
+          label: "删除数据库",
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          action: () => {
+            if (!database) return;
+            setDropConfirmText("");
+            setDropTarget({ kind: "database", connectionId, database, name: database });
+          },
+        },
+      ];
+    }
+    if (kind === "table") {
+      const tableName = name ?? "";
+      const db = database ?? "";
+      return [
+        { label: "打开表数据", icon: <Table2 size={13} />, action: () => useTabStore.getState().openTableData({ connectionId, database: db, table: tableName }) },
+        { label: "设计 / 查看表结构", icon: <Columns3 size={13} />, action: () => useTabStore.getState().openTableStructure({ connectionId, database: db, table: tableName }) },
+        { label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, db, `SELECT *\nFROM \`${tableName}\`\nLIMIT 100;`) },
+        { label: "复制表名", icon: <Copy size={13} />, action: () => handleCopy(tableName, "表名已复制") },
+        { label: "复制建表 DDL", icon: <FileCode2 size={13} />, action: () => void copyCreateDdl(connectionId, db, tableName) },
+        { label: "刷新", icon: <RefreshCw size={13} />, action: () => void handleRefreshSchema(connectionId, db) },
+        {
+          label: "删除表",
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          action: () => {
+            setDropConfirmText("");
+            setDropTarget({ kind: "table", connectionId, database: db, table: tableName, name: tableName });
+          },
+        },
+      ];
+    }
+    if (kind === "view") {
+      const viewName = name ?? "";
+      const db = database ?? "";
+      return [
+        { label: "打开视图数据", icon: <Table2 size={13} />, action: () => useTabStore.getState().openTableData({ connectionId, database: db, table: viewName }) },
+        { label: "复制名称", icon: <Copy size={13} />, action: () => handleCopy(viewName, "视图名已复制") },
+        {
+          label: "删除视图",
+          icon: <Trash2 size={13} />,
+          danger: true,
+          dividerBefore: true,
+          action: () => {
+            setDropConfirmText("");
+            setDropTarget({ kind: "view", connectionId, database: db, table: viewName, name: viewName });
+          },
+        },
+      ];
+    }
+    return [{ label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, database ?? null) }];
+  }, [connections, handleRefreshConnection, handleRefreshSchema, menu, onCreateTable, openQuery, removeConnection, selectedConnectionId, setConnections, statuses, toggleConnection]);
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-surface" data-testid="object-explorer">
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-2.5">
+        <div className="relative min-w-0 flex-1">
+          <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
+          <input
+            aria-label="筛选对象"
+            value={filterQuery}
+            onChange={(event) => setFilterQuery(event.target.value)}
+            placeholder="筛选连接、数据库、表…"
+            className="h-7 w-full rounded-md border border-line bg-app pl-7 pr-7 text-[11px] text-ink outline-none placeholder:text-muted/60 focus:border-accent focus:ring-2 focus:ring-accent/15"
+          />
+          {filterQuery ? (
+            <button type="button" aria-label="清除筛选" onClick={() => setFilterQuery("")} className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted hover:bg-raised hover:text-ink">
+              <X size={12} />
+            </button>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          aria-label="刷新对象浏览器"
+          title="刷新"
+          onClick={() => {
+            for (const connection of connections) {
+              if (statuses[connection.id] === "connected") void handleRefreshConnection(connection.id);
+            }
+          }}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-raised hover:text-ink"
+        >
+          <RefreshCw size={13} />
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-auto py-1.5" onClick={() => setMenu(null)}>
+        {filteredConnections.length === 0 ? (
+          <div className="px-4 py-8 text-center">
+            <Database size={22} className="mx-auto mb-2 text-muted/40" />
+            <p className="text-xs text-muted">{filterQuery ? "没有匹配的对象" : "还没有连接"}</p>
+            {!filterQuery ? (
+              <Button className="mt-3" size="xs" variant="primary" icon={<Plus size={12} />} onClick={() => setConnectionModal({ open: true, mode: "create", connection: null })}>
+                新建连接
+              </Button>
+            ) : null}
+          </div>
+        ) : (
+          filteredConnections.map((connection) => {
+            const status = statuses[connection.id] ?? "disconnected";
+            const connKey = `conn:${connection.id}`;
+            const isExpanded = Boolean(expanded[connKey]) || (Boolean(filterQuery) && Boolean(caches[connection.id]?.databases));
+            const cache = caches[connection.id];
+            const statusLabel = status === "connected" ? "已连接" : status === "connecting" ? "连接中" : status === "error" ? "错误" : "未连接";
+            return (
+              <div key={connection.id} data-testid={`connection-node-${connection.id}`}>
+                <div
+                  role="treeitem"
+                  aria-expanded={isExpanded}
+                  tabIndex={0}
+                  data-testid={`connection-row-${connection.id}`}
+                  onDoubleClick={() => {
+                    if (status === "connected") void toggleConnectionNode(connection.id);
+                    else void connect(connection.id, true);
+                  }}
+                  onContextMenu={(event) => openMenu(event, { kind: "connection", connectionId: connection.id })}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    useConnectionStore.getState().selectConnection(connection.id);
+                  }}
+                  className={cn(
+                    "group mx-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised",
+                    selectedConnectionId === connection.id && "bg-accent/[0.07]",
+                  )}
+                >
+                  <button
+                    type="button"
+                    aria-label={`展开 ${connection.name}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void toggleConnectionNode(connection.id);
+                    }}
+                    className="flex h-5 w-4 shrink-0 items-center justify-center rounded text-muted hover:text-ink"
+                  >
+                    {status === "connecting" ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : isExpanded ? (
+                      <ChevronDown size={13} />
+                    ) : (
+                      <ChevronRight size={13} />
+                    )}
+                  </button>
+                  <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: connection.color ?? "#64748b" }} />
+                  <Server size={13} className="shrink-0 text-muted" />
+                  <span className="min-w-0 flex-1 truncate font-medium">{connection.name}</span>
+                  <span
+                    data-testid={`connection-status-${connection.id}`}
+                    title={statusLabel}
+                    className={cn(
+                      "shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-medium",
+                      status === "connected" && "bg-success/15 text-success",
+                      status === "connecting" && "bg-warning/15 text-warning",
+                      status === "error" && "bg-danger/15 text-danger",
+                      status === "disconnected" && "bg-raised text-muted/80",
+                    )}
+                  >
+                    {statusLabel}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={status === "connected" ? `断开 ${connection.name}` : `连接 ${connection.name}`}
+                    title={status === "connected" ? "断开连接" : "连接"}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void toggleConnection(connection.id);
+                    }}
+                    className="hidden shrink-0 rounded p-1 text-muted hover:bg-surface hover:text-ink group-hover:inline-flex"
+                  >
+                    {status === "connected" ? <Unplug size={12} /> : <Plug size={12} />}
+                  </button>
+                </div>
+
+                {isExpanded ? (
+                  <div className="ml-2 border-l border-line/60 pl-1">
+                    {!cache?.databases ? (
+                      <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] text-muted">
+                        <Loader2 size={11} className="animate-spin" /> 加载数据库…
+                      </div>
+                    ) : (
+                      cache.databases
+                        .filter((database) => isDatabaseVisible(database, cache, filterQuery))
+                        .map((database) => {
+                          const dbKey = `db:${connection.id}:${database.name}`;
+                          const dbOpen = Boolean(expanded[dbKey]) || (Boolean(filterQuery) && hasMatchingChild(database.name, cache, filterQuery));
+                          const dbLoading = loadingKeys.has(`schema:${connection.id}:${database.name}`);
+                          return (
+                            <div key={database.name}>
+                              <DatabaseNode
+                                connectionId={connection.id}
+                                connectionName={connection.name}
+                                database={database}
+                                expanded={dbOpen}
+                                loading={dbLoading}
+                                filterQuery={filterQuery}
+                                cache={cache}
+                                onToggle={() => void toggleDatabaseNode(connection.id, database.name)}
+                                onContextMenu={(event) => openMenu(event, { kind: "database", connectionId: connection.id, database: database.name, name: database.name })}
+                                onOpenTable={(table, mode) => {
+                                  if (mode === "data") useTabStore.getState().openTableData({ connectionId: connection.id, database: database.name, table });
+                                  else useTabStore.getState().openTableStructure({ connectionId: connection.id, database: database.name, table });
+                                }}
+                                onOpenView={(view) => useTabStore.getState().openTableData({ connectionId: connection.id, database: database.name, table: view })}
+                                onViewContext={(event, view) => openMenu(event, { kind: "view", connectionId: connection.id, database: database.name, name: view })}
+                                onTableContext={(event, table) => openMenu(event, { kind: "table", connectionId: connection.id, database: database.name, name: table })}
+                                onRoutineContext={(event, routine) => openMenu(event, { kind: "routine", connectionId: connection.id, database: database.name, name: routine })}
+                              />
+                            </div>
+                          );
+                        })
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {menu ? (
+        <div
+          role="menu"
+          data-testid="context-menu"
+          style={{ left: menu.x, top: menu.y, width: MENU_WIDTH }}
+          className="fixed z-[120] rounded-lg border border-line bg-surface p-1 text-ink shadow-2xl"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {menuItems.map((item) => (
+            <div key={item.label}>
+              {item.dividerBefore ? <div className="my-1 border-t border-line" /> : null}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenu(null);
+                  item.action();
+                }}
+                className={cn(
+                  "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors",
+                  item.danger ? "text-danger hover:bg-danger/10" : "text-ink hover:bg-raised",
+                )}
+              >
+                <span className="shrink-0 opacity-80">{item.icon}</span>
+                <span className="truncate">{item.label}</span>
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <ConnectionModal
+        open={connectionModal.open}
+        mode={connectionModal.mode}
+        connection={connectionModal.connection}
+        onClose={() => setConnectionModal({ open: false, mode: "create", connection: null })}
+      />
+
+      <Modal
+        open={Boolean(createDbTarget)}
+        title="新建数据库"
+        subtitle="使用 utf8mb4 安全存储 CJK 与 Emoji"
+        onClose={() => setCreateDbTarget(null)}
+        widthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setCreateDbTarget(null)}>取消</Button>
+            <Button variant="primary" disabled={!createDbName.trim() || creatingDb} onClick={() => void handleCreateDatabase()}>
+              {creatingDb ? "创建中…" : "创建数据库"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <label className="block space-y-1.5">
+            <span className="text-[11px] font-medium text-muted">数据库名称</span>
+            <input
+              autoFocus
+              aria-label="数据库名称"
+              value={createDbName}
+              onChange={(event) => setCreateDbName(event.target.value)}
+              placeholder="my_new_database"
+              className="h-9 w-full rounded-md border border-line bg-app px-3 font-mono text-xs text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
+            />
+          </label>
+          <label className="block space-y-1.5">
+            <span className="text-[11px] font-medium text-muted">字符集</span>
+            <select
+              aria-label="字符集"
+              value={createDbCharset}
+              onChange={(event) => setCreateDbCharset(event.target.value)}
+              className="h-9 w-full rounded-md border border-line bg-app px-3 text-xs text-ink outline-none focus:border-accent"
+            >
+              <option value="utf8mb4">utf8mb4</option>
+              <option value="utf8mb3">utf8mb3</option>
+              <option value="latin1">latin1</option>
+            </select>
+          </label>
+        </div>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(dropTarget)}
+        title={dropTarget?.kind === "database" ? "删除数据库" : dropTarget?.kind === "view" ? "删除视图" : "删除表"}
+        message={`此操作将永久删除 ${dropTarget?.database ?? ""}.${dropTarget?.name ?? ""} 及其数据，且无法撤销。`}
+        confirmLabel="永久删除"
+        requireText={dropTarget?.name}
+        inputValue={dropConfirmText}
+        onInputChange={setDropConfirmText}
+        busy={dropping}
+        onCancel={() => {
+          setDropTarget(null);
+          setDropConfirmText("");
+        }}
+        onConfirm={() => void handleDrop()}
+      />
+    </div>
+  );
+}
+
+function isDatabaseVisible(database: DatabaseInfo, cache: NonNullable<ReturnType<typeof useConnectionStore.getState>["caches"][string]>, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if (database.name.toLowerCase().includes(q)) return true;
+  const tables = cache.tables[database.name] ?? [];
+  const views = cache.views[database.name] ?? [];
+  const routines = cache.routines[database.name] ?? [];
+  return (
+    tables.some((table) => table.name.toLowerCase().includes(q)) ||
+    views.some((view) => view.name.toLowerCase().includes(q)) ||
+    routines.some((routine) => routine.name.toLowerCase().includes(q))
+  );
+}
+
+function hasMatchingChild(database: string, cache: NonNullable<ReturnType<typeof useConnectionStore.getState>["caches"][string]>, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return false;
+  if (database.toLowerCase().includes(q)) return false;
+  const tables = cache.tables[database] ?? [];
+  const views = cache.views[database] ?? [];
+  const routines = cache.routines[database] ?? [];
+  return (
+    tables.some((table) => table.name.toLowerCase().includes(q)) ||
+    views.some((view) => view.name.toLowerCase().includes(q)) ||
+    routines.some((routine) => routine.name.toLowerCase().includes(q))
+  );
+}
+
+interface DatabaseNodeProps {
+  connectionId: string;
+  connectionName: string;
+  database: DatabaseInfo;
+  expanded: boolean;
+  loading: boolean;
+  filterQuery: string;
+  cache: NonNullable<ReturnType<typeof useConnectionStore.getState>["caches"][string]>;
+  onToggle: () => void;
+  onContextMenu: (event: React.MouseEvent) => void;
+  onOpenTable: (table: string, mode: "data" | "structure") => void;
+  onOpenView: (view: string) => void;
+  onViewContext: (event: React.MouseEvent, view: string) => void;
+  onTableContext: (event: React.MouseEvent, table: string) => void;
+  onRoutineContext: (event: React.MouseEvent, routine: string) => void;
+}
+
+function DatabaseNode({
+  database,
+  expanded,
+  loading,
+  filterQuery,
+  cache,
+  onToggle,
+  onContextMenu,
+  onOpenTable,
+  onOpenView,
+  onViewContext,
+  onTableContext,
+  onRoutineContext,
+}: DatabaseNodeProps) {
+  const q = filterQuery.trim().toLowerCase();
+  const tables = (cache.tables[database.name] ?? []).filter((table) => !q || table.name.toLowerCase().includes(q));
+  const views = (cache.views[database.name] ?? []).filter((view) => !q || view.name.toLowerCase().includes(q));
+  const routines = (cache.routines[database.name] ?? []).filter((routine) => !q || routine.name.toLowerCase().includes(q));
+  const schemaLoaded = Array.isArray(cache.tables[database.name]);
+
+  return (
+    <div data-testid={`database-node-${database.name}`}>
+      <div
+        role="treeitem"
+        aria-expanded={expanded}
+        data-testid={`database-row-${database.name}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          onToggle();
+        }}
+        onContextMenu={onContextMenu}
+        onDoubleClick={(event) => {
+          event.stopPropagation();
+          onToggle();
+        }}
+        className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
+      >
+        <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted">
+          {loading ? <Loader2 size={12} className="animate-spin" /> : expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+        <Database size={13} className={cn("shrink-0", expanded ? "text-accent" : "text-muted")} />
+        <span className="min-w-0 flex-1 truncate">{database.name}</span>
+        {database.tableCount !== undefined && database.tableCount !== null ? (
+          <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[9px] text-muted">{database.tableCount}</span>
+        ) : null}
+      </div>
+
+      {expanded ? (
+        <div className="ml-3 border-l border-line/50 pl-1">
+          {loading && !schemaLoaded ? (
+            <div className="flex items-center gap-1.5 px-3 py-1 text-[11px] text-muted">
+              <Loader2 size={11} className="animate-spin" /> 加载对象…
+            </div>
+          ) : (
+            <>
+              {tables.length > 0 ? <GroupLabel label="表" count={tables.length} /> : null}
+              {tables.map((table) => (
+                <div
+                  key={table.name}
+                  role="treeitem"
+                  data-testid={`table-row-${table.name}`}
+                  title={`${table.engine ?? "InnoDB"} · ${formatNumber(table.rowCount)} 行 · ${table.comment || "无注释"}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenTable(table.name, "data");
+                  }}
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    onOpenTable(table.name, "data");
+                  }}
+                  onContextMenu={(event) => onTableContext(event, table.name)}
+                  className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
+                >
+                  <span className="w-4 shrink-0" />
+                  <Table2 size={13} className="shrink-0 text-muted" />
+                  <span className="min-w-0 flex-1 truncate">{table.name}</span>
+                  {table.rowCount !== undefined && table.rowCount !== null ? (
+                    <span className="shrink-0 font-mono text-[9px] text-muted/80">{formatNumber(table.rowCount)}</span>
+                  ) : null}
+                </div>
+              ))}
+              {views.length > 0 ? <GroupLabel label="视图" count={views.length} /> : null}
+              {views.map((view) => (
+                <div
+                  key={view.name}
+                  role="treeitem"
+                  data-testid={`view-row-${view.name}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenView(view.name);
+                  }}
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    onOpenView(view.name);
+                  }}
+                  onContextMenu={(event) => onViewContext(event, view.name)}
+                  className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
+                >
+                  <span className="w-4 shrink-0" />
+                  <Columns3 size={13} className="shrink-0 text-violet-500" />
+                  <span className="min-w-0 flex-1 truncate">{view.name}</span>
+                  {view.isUpdatable ? <span className="shrink-0 rounded bg-success/10 px-1 py-0.5 text-[8px] text-success">RW</span> : null}
+                </div>
+              ))}
+              {routines.length > 0 ? <GroupLabel label="存储过程 / 函数" count={routines.length} /> : null}
+              {routines.map((routine) => (
+                <div
+                  key={`${routine.kind}-${routine.name}`}
+                  role="treeitem"
+                  title={routine.comment ?? routine.name}
+                  onClick={(event) => event.stopPropagation()}
+                  onContextMenu={(event) => onRoutineContext(event, routine.name)}
+                  className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
+                >
+                  <span className="w-4 shrink-0" />
+                  <FileCode2 size={13} className="shrink-0 text-amber-500" />
+                  <span className="min-w-0 flex-1 truncate">{routine.name}</span>
+                  <span className="shrink-0 font-mono text-[8px] uppercase text-muted/70">{routine.kind === "procedure" ? "PROC" : "FUNC"}</span>
+                </div>
+              ))}
+              {tables.length === 0 && views.length === 0 && routines.length === 0 && schemaLoaded ? (
+                <div className="px-4 py-1.5 text-[11px] text-muted">此数据库中暂无对象</div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function GroupLabel({ label, count }: { label: string; count: number }) {
+  return (
+    <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted/80">
+      <span>{label}</span>
+      <span className="font-mono text-[9px] opacity-70">{count}</span>
+    </div>
+  );
+}
+
+export default ObjectExplorer;

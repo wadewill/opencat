@@ -1,95 +1,380 @@
-import { Database, Moon, ShieldCheck, Sun } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Database, Plus, Terminal } from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 
-type Theme = "light" | "dark";
+import { ipc } from "./api/client";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ActivityLogDrawer } from "./components/Layout/ActivityLogDrawer";
+import { AppToolbar } from "./components/Layout/AppToolbar";
+import { TabStrip } from "./components/Layout/TabStrip";
+import { Button } from "./components/ui/Button";
+import { ConfirmDialog } from "./components/ui/ConfirmDialog";
+import { Toasts } from "./components/ui/Toasts";
+import { ConnectionModal, type ConnectionModalMode } from "./features/connections/ConnectionModal";
+import { ObjectExplorer } from "./features/explorer/ObjectExplorer";
+import { QueryView } from "./features/query/QueryView";
+import { TableDataView } from "./features/table-data/TableDataView";
+import { CreateTableModal } from "./features/table-structure/CreateTableModal";
+import { TableStructureView } from "./features/table-structure/TableStructureView";
+import { reportIpcError, syncInitialTheme, useAppStore } from "./stores/useAppStore";
+import { useConnectionStore } from "./stores/useConnectionStore";
+import { useTabStore, type QueryTab } from "./stores/useTabStore";
 
-const THEME_KEY = "opencat.theme";
-
-function initialTheme(): Theme {
-  if (typeof window === "undefined") {
-    return "light";
-  }
-  let stored: string | null = null;
-  try {
-    stored = window.localStorage.getItem(THEME_KEY);
-  } catch {
-    stored = null;
-  }
-  if (stored === "light" || stored === "dark") {
-    return stored;
-  }
-  if (typeof window.matchMedia === "function") {
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-  }
-  return "light";
-}
+const MemoTableDataView = memo(TableDataView);
+const MemoTableStructureView = memo(TableStructureView);
 
 export function App() {
-  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const sidebarWidth = useAppStore((state) => state.sidebarWidth);
+  const setSidebarWidth = useAppStore((state) => state.setSidebarWidth);
+  const logDrawerHeight = useAppStore((state) => state.logDrawerHeight);
+  const setLogDrawerHeight = useAppStore((state) => state.setLogDrawerHeight);
+  const logDrawerOpen = useAppStore((state) => state.logDrawerOpen);
+  const toggleLogDrawer = useAppStore((state) => state.toggleLogDrawer);
+
+  const connections = useConnectionStore((state) => state.connections);
+  const statuses = useConnectionStore((state) => state.statuses);
+  const setConnections = useConnectionStore((state) => state.setConnections);
+  const setStatus = useConnectionStore((state) => state.setStatus);
+  const selectConnection = useConnectionStore((state) => state.selectConnection);
+
+  const tabs = useTabStore((state) => state.tabs);
+  const activeTabId = useTabStore((state) => state.activeTabId);
+  const setActiveTab = useTabStore((state) => state.setActiveTab);
+  const requestCloseTab = useTabStore((state) => state.requestCloseTab);
+  const confirmCloseTab = useTabStore((state) => state.confirmCloseTab);
+  const cancelCloseTab = useTabStore((state) => state.cancelCloseTab);
+  const pendingCloseTabId = useTabStore((state) => state.pendingCloseTabId);
+  const pendingCloseOthersId = useTabStore((state) => state.pendingCloseOthersId);
+  const confirmCloseOthers = useTabStore((state) => state.confirmCloseOthers);
+  const openQuery = useTabStore((state) => state.openQuery);
+
+  const pendingCloseTab = tabs.find((tab) => tab.id === pendingCloseTabId);
+  const pendingCloseOthers = tabs.find((tab) => tab.id === pendingCloseOthersId);
+
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [connectionModal, setConnectionModal] = useState<{ open: boolean; mode: ConnectionModalMode; connection: ReturnType<typeof useConnectionStore.getState>["connections"][number] | null }>({
+    open: false,
+    mode: "create",
+    connection: null,
+  });
+  const [createTableTarget, setCreateTableTarget] = useState<{ connectionId: string; database: string } | null>(null);
+  const resizingSidebar = useRef(false);
+  const resizingLog = useRef(false);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      window.localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // Theme still applies for the current session when storage is unavailable.
-    }
-  }, [theme]);
+    syncInitialTheme();
+  }, []);
 
-  const nextTheme: Theme = theme === "light" ? "dark" : "light";
+  const loadConnections = useCallback(async (): Promise<void> => {
+    try {
+      const list = await ipc.listConnections();
+      setConnections(list);
+      const statusPairs = await Promise.all(
+        list.map(async (connection) => {
+          try {
+            return [connection.id, await ipc.getConnectionStatus({ connectionId: connection.id })] as const;
+          } catch {
+            return [connection.id, "disconnected"] as const;
+          }
+        }),
+      );
+      for (const [id, status] of statusPairs) setStatus(id, status);
+      const initial = list.find((item) => statusPairs.find(([id]) => id === item.id)?.[1] === "connected") ?? list[0];
+      if (initial) selectConnection(initial.id);
+      if (!useConnectionStore.getState().selectedConnectionId && list[0]) {
+        selectConnection(list[0].id);
+      }
+    } catch (error: unknown) {
+      reportIpcError(error, "加载连接列表失败");
+    } finally {
+      setBootstrapping(false);
+    }
+  }, [selectConnection, setConnections, setStatus]);
+
+  useEffect(() => {
+    void loadConnections();
+  }, [loadConnections]);
+
+  useEffect(() => {
+    if (!useTabStore.getState().activeTabId && tabs.length > 0) {
+      setActiveTab(tabs[tabs.length - 1]?.id ?? "");
+    }
+  }, [setActiveTab, tabs]);
+
+  useEffect(() => {
+    const onPointerMove = (event: PointerEvent): void => {
+      if (resizingSidebar.current) {
+        const next = Math.max(220, Math.min(520, event.clientX));
+        setSidebarWidth(next);
+      }
+      if (resizingLog.current) {
+        const next = Math.max(120, Math.min(480, window.innerHeight - event.clientY));
+        setLogDrawerHeight(next);
+      }
+    };
+    const onPointerUp = (): void => {
+      if (resizingSidebar.current || resizingLog.current) {
+        resizingSidebar.current = false;
+        resizingLog.current = false;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [setLogDrawerHeight, setSidebarWidth]);
+
+  const handleNewQuery = useCallback((): void => {
+    const selectedId = useConnectionStore.getState().selectedConnectionId ?? connections[0]?.id ?? "";
+    if (!selectedId) {
+      setConnectionModal({ open: true, mode: "create", connection: null });
+      useAppStore.getState().pushToast({ kind: "info", title: "先创建一个数据库连接" });
+      return;
+    }
+    const connection = connections.find((item) => item.id === selectedId);
+    const database = useConnectionStore.getState().selectedDatabase[selectedId] ?? connection?.database ?? null;
+    openQuery({ connectionId: selectedId, database });
+  }, [connections, openQuery]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+      if (key === "w") {
+        const activeId = useTabStore.getState().activeTabId;
+        if (activeId) {
+          event.preventDefault();
+          requestCloseTab(activeId);
+        }
+      } else if (key === "t") {
+        event.preventDefault();
+        handleNewQuery();
+      } else if (key === "`" || (event.shiftKey && key === "l")) {
+        event.preventDefault();
+        toggleLogDrawer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleNewQuery, requestCloseTab, toggleLogDrawer]);
+
+  const handleRefreshAll = useCallback(async (): Promise<void> => {
+    setRefreshing(true);
+    try {
+      const list = await ipc.listConnections();
+      setConnections(list);
+      for (const connection of list) {
+        if ((statuses[connection.id] ?? "disconnected") === "connected") {
+          const databases = await ipc.listDatabases({ connectionId: connection.id });
+          useConnectionStore.getState().setDatabases(connection.id, databases);
+        }
+      }
+      useAppStore.getState().pushToast({ kind: "success", title: "已刷新连接与数据库列表" });
+    } catch (error: unknown) {
+      reportIpcError(error, "刷新失败");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [setConnections, statuses]);
 
   return (
-    <main className="flex min-h-screen flex-col bg-app text-ink">
-      <header className="flex h-14 items-center justify-between border-b border-line bg-surface px-5">
-        <div className="flex items-center gap-3">
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-accent-fg">
-            <Database aria-hidden="true" size={18} />
-          </span>
-          <span className="text-base font-semibold tracking-tight">OpenCat</span>
-          <span className="rounded bg-raised px-2 py-0.5 font-mono text-xs text-muted">
-            MySQL Studio
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={() => setTheme(nextTheme)}
-          aria-label={nextTheme === "dark" ? "切换到深色主题" : "切换到浅色主题"}
-          className="inline-flex h-9 items-center gap-2 rounded-lg border border-line px-3 text-sm text-ink transition-colors hover:bg-raised"
-        >
-          {theme === "dark" ? (
-            <Sun aria-hidden="true" size={16} />
-          ) : (
-            <Moon aria-hidden="true" size={16} />
-          )}
-          {theme === "dark" ? "浅色" : "深色"}
-        </button>
-      </header>
+    <div className="flex h-screen min-h-0 w-screen min-w-0 flex-col overflow-hidden bg-app text-ink" data-testid="app-shell">
+      <AppToolbar
+        onNewConnection={() => setConnectionModal({ open: true, mode: "create", connection: null })}
+        onNewQuery={handleNewQuery}
+        onRefresh={() => void handleRefreshAll()}
+        refreshing={refreshing}
+      />
 
-      <section className="flex flex-1 items-center justify-center p-8">
-        <div className="w-full max-w-2xl rounded-2xl border border-line bg-surface p-8 shadow-sm">
-          <div className="mb-4 inline-flex items-center gap-2 rounded-full bg-raised px-3 py-1 text-xs font-medium text-muted">
-            <ShieldCheck aria-hidden="true" size={14} />
-            Tauri v2 · Rust · React · TypeScript
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        <aside
+          className="flex min-h-0 shrink-0 flex-col overflow-hidden border-r border-line bg-surface"
+          style={{ width: `${sidebarWidth}px` }}
+          aria-label="对象浏览器"
+        >
+          <ErrorBoundary fallback={() => <PaneError label="对象浏览器" />}>
+            <ObjectExplorer onCreateTable={(connectionId, database) => setCreateTableTarget({ connectionId, database })} />
+          </ErrorBoundary>
+        </aside>
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整对象浏览器宽度"
+          tabIndex={0}
+          onPointerDown={() => {
+            resizingSidebar.current = true;
+            document.body.style.cursor = "col-resize";
+            document.body.style.userSelect = "none";
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowLeft") setSidebarWidth(sidebarWidth - 16);
+            if (event.key === "ArrowRight") setSidebarWidth(sidebarWidth + 16);
+          }}
+          className="group flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-app hover:bg-accent/15 focus:outline-none focus-visible:bg-accent/25"
+        >
+          <span className="h-8 w-0.5 rounded-full bg-line/80 transition-colors group-hover:bg-accent/60" />
+        </div>
+
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <TabStrip />
+
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            {bootstrapping ? (
+              <div className="flex h-full items-center justify-center text-xs text-muted">正在初始化工作区…</div>
+            ) : tabs.length === 0 ? (
+              <EmptyWorkspace
+                hasConnections={connections.length > 0}
+                onNewConnection={() => setConnectionModal({ open: true, mode: "create", connection: null })}
+                onNewQuery={handleNewQuery}
+              />
+            ) : (
+              tabs.map((tab) => (
+                <div
+                  key={tab.id}
+                  className={tab.id === activeTabId ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "hidden"}
+                  data-testid={`workspace-tab-${tab.id}`}
+                >
+                  <ErrorBoundary fallback={() => <PaneError label={tab.title} />}>
+                    {tab.type === "table-data" ? <MemoTableDataView tab={tab} /> : null}
+                    {tab.type === "table-structure" ? <MemoTableStructureView tab={tab} /> : null}
+                    {tab.type === "query" ? <QueryView tab={tab as QueryTab} active={tab.id === activeTabId} /> : null}
+                  </ErrorBoundary>
+                </div>
+              ))
+            )}
           </div>
-          <h1 className="mb-3 text-3xl font-semibold tracking-tight">OpenCat 已就绪</h1>
-          <p className="mb-6 text-sm leading-7 text-muted">
-            MySQL 桌面客户端的基础架构已经搭建完成。连接管理、对象浏览、SQL 编辑与结果表格将由后续模块接入。
-          </p>
-          <div className="grid gap-3 sm:grid-cols-3">
-            {[
-              ["安全编码", "BIGINT / DECIMAL 无损字符串传输"],
-              ["SQL 工作台", "CodeMirror 6 多语句执行与取消"],
-              ["结果浏览", "虚拟化表格与在线编辑预览"],
-            ].map(([title, detail]) => (
-              <div key={title} className="rounded-xl border border-line bg-raised p-4">
-                <h2 className="mb-1 text-sm font-medium">{title}</h2>
-                <p className="text-xs leading-5 text-muted">{detail}</p>
-              </div>
-            ))}
+
+          {logDrawerOpen ? (
+            <ActivityLogDrawer
+              height={logDrawerHeight}
+              onResizeStart={() => {
+                resizingLog.current = true;
+                document.body.style.cursor = "row-resize";
+                document.body.style.userSelect = "none";
+              }}
+            />
+          ) : null}
+        </main>
+      </div>
+
+      <ConnectionModal
+        open={connectionModal.open}
+        mode={connectionModal.mode}
+        connection={connectionModal.connection}
+        onClose={() => setConnectionModal({ open: false, mode: "create", connection: null })}
+      />
+
+      <CreateTableModal
+        open={Boolean(createTableTarget)}
+        connectionId={createTableTarget?.connectionId ?? ""}
+        database={createTableTarget?.database ?? ""}
+        onClose={() => setCreateTableTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingCloseOthers)}
+        title="关闭其他未保存的标签页？"
+        message={`关闭其他标签页会丢弃其中尚未保存的更改（例如 “${pendingCloseOthers?.title ?? ""}”）。是否继续？`}
+        confirmLabel="全部关闭"
+        onCancel={cancelCloseTab}
+        onConfirm={() => {
+          if (pendingCloseOthersId) confirmCloseOthers(pendingCloseOthersId);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingCloseTab)}
+        title="关闭未保存的标签页？"
+        message={`“${pendingCloseTab?.title ?? ""}” 包含尚未保存的更改。关闭后修改将丢失。`}
+        confirmLabel="放弃并关闭"
+        onCancel={cancelCloseTab}
+        onConfirm={() => {
+          if (pendingCloseTabId) confirmCloseTab(pendingCloseTabId);
+        }}
+      />
+
+      <Toasts />
+    </div>
+  );
+}
+
+function PaneError({ label }: { label: string }) {
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+      <Database size={22} className="text-muted/40" />
+      <div>
+        <p className="text-sm font-medium text-ink">“{label}” 暂时无法显示</p>
+        <p className="mt-1 text-xs text-muted">应用已安全隔离该面板，其他工作区仍可正常使用。</p>
+      </div>
+      <Button size="xs" variant="subtle" onClick={() => window.location.reload()}>
+        重新加载面板
+      </Button>
+    </div>
+  );
+}
+
+function EmptyWorkspace({
+  hasConnections,
+  onNewConnection,
+  onNewQuery,
+}: {
+  hasConnections: boolean;
+  onNewConnection: () => void;
+  onNewQuery: () => void;
+}) {
+  const connectedCount = useConnectionStore((state) => state.connections.filter((item) => state.statuses[item.id] === "connected").length);
+  return (
+    <div className="flex h-full items-center justify-center overflow-auto p-8">
+      <div className="w-full max-w-xl">
+        <div className="mb-6 flex items-center gap-3">
+          <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent text-accent-fg shadow-sm">
+            <Database size={21} />
+          </span>
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-ink">OpenCat 工作台</h1>
+            <p className="text-xs text-muted">选择左侧对象开始浏览，或打开一个新的 SQL 查询窗口。</p>
           </div>
         </div>
-      </section>
-    </main>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button type="button" onClick={onNewQuery} className="group rounded-xl border border-line bg-surface p-4 text-left shadow-sm transition-all hover:border-accent/40 hover:shadow-md">
+            <span className="mb-2 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-accent/10 text-accent">
+              <Terminal size={16} />
+            </span>
+            <p className="text-sm font-medium text-ink">新建 SQL 查询</p>
+            <p className="mt-1 text-xs leading-5 text-muted">多语句执行、智能补全与格式化，支持结果导出。</p>
+            <span className="mt-3 inline-block font-mono text-[10px] text-muted/70">⌘/Ctrl + T</span>
+          </button>
+          <button type="button" onClick={onNewConnection} className="group rounded-xl border border-line bg-surface p-4 text-left shadow-sm transition-all hover:border-accent/40 hover:shadow-md">
+            <span className="mb-2 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-accent/10 text-accent">
+              <Plus size={16} />
+            </span>
+            <p className="text-sm font-medium text-ink">新建 MySQL 连接</p>
+            <p className="mt-1 text-xs leading-5 text-muted">配置 TLS、字符集与超时，测试后保存到本机。</p>
+            <span className="mt-3 inline-block font-mono text-[10px] text-muted/70">{hasConnections ? `已有 ${connectedCount} 个活跃连接` : "开始配置第一个连接"}</span>
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-3 gap-2">
+          {[
+            ["精确数值", "BIGINT / DECIMAL 字符串无损展示"],
+            ["安全二进制", "BLOB 十六进制预览，无乱码"],
+            ["虚拟网格", "10,000 行 × 25 列 60fps 滚动"],
+          ].map(([title, detail]) => (
+            <div key={title} className="rounded-lg border border-line bg-raised/40 p-3">
+              <p className="text-[11px] font-medium text-ink">{title}</p>
+              <p className="mt-1 text-[10px] leading-4 text-muted">{detail}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
   );
 }
 
