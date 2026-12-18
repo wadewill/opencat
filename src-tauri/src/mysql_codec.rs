@@ -138,11 +138,8 @@ pub fn decode_cell(value: &Value, column: &Column) -> CellValue {
         Value::Time(negative, days, hours, minutes, seconds, micros) => {
             let total_hours = days.saturating_mul(24).saturating_add(u32::from(*hours));
             let sign = if *negative { "-" } else { "" };
-            let value = if *micros == 0 {
-                format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}")
-            } else {
-                format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}.{micros:06}")
-            };
+            let fraction = format_fraction(*micros, column.decimals());
+            let value = format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}{fraction}");
             CellValue::Text { value }
         }
         Value::Bytes(bytes) => decode_bytes(bytes, column),
@@ -203,10 +200,22 @@ fn format_date_parts(column: &Column, parts: DateParts) -> String {
     );
     if is_date_only {
         format!("{year:04}-{month:02}-{day:02}")
-    } else if micros == 0 {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
     } else {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{micros:06}")
+        let fraction = format_fraction(micros, column.decimals());
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}{fraction}")
+    }
+}
+
+fn format_fraction(micros: u32, decimals: u8) -> String {
+    if micros == 0 {
+        return String::new();
+    }
+    let digits = format!("{micros:06}");
+    let precision = usize::from(decimals.min(6));
+    if precision == 0 || precision >= digits.len() {
+        format!(".{digits}")
+    } else {
+        format!(".{}", &digits[..precision])
     }
 }
 
@@ -706,6 +715,45 @@ mod tests {
             decode_cell(&Value::Float(1.5_f32), &float_col),
             CellValue::Number {
                 value: "1.5".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn respects_fractional_second_precision_from_column_metadata() {
+        let time_millis = Column::new(ColumnType::MYSQL_TYPE_TIME)
+            .with_name(b"time_val")
+            .with_character_set(63)
+            .with_decimals(3);
+        assert_eq!(
+            decode_cell(&Value::Time(false, 0, 12, 34, 56, 789_000), &time_millis),
+            CellValue::Text {
+                value: "12:34:56.789".to_string()
+            }
+        );
+
+        let datetime_micros = Column::new(ColumnType::MYSQL_TYPE_DATETIME)
+            .with_name(b"dt_val")
+            .with_character_set(63)
+            .with_decimals(6);
+        assert_eq!(
+            decode_cell(
+                &Value::Date(2026, 12, 18, 23, 59, 58, 123_456),
+                &datetime_micros
+            ),
+            CellValue::Text {
+                value: "2026-12-18 23:59:58.123456".to_string()
+            }
+        );
+
+        let datetime_zero = Column::new(ColumnType::MYSQL_TYPE_DATETIME)
+            .with_name(b"dt_val")
+            .with_character_set(63)
+            .with_decimals(0);
+        assert_eq!(
+            decode_cell(&Value::Date(2026, 12, 18, 9, 8, 7, 0), &datetime_zero),
+            CellValue::Text {
+                value: "2026-12-18 09:08:07".to_string()
             }
         );
     }

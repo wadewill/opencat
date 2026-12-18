@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "./App";
@@ -42,5 +42,14 @@ describe("OpenCat shell", () => {
 
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(screen.getByRole("button", { name: "切换到浅色主题" })).toBeInTheDocument();
+  });
+
+  it("warms the database cache for already-connected profiles", async () => {
+    render(<App />);
+    expect(await screen.findByText("本地开发 MySQL", {}, { timeout: 2000 })).toBeInTheDocument();
+    await waitFor(() => {
+      const cached = useConnectionStore.getState().caches["conn-local"]?.databases;
+      expect(cached?.some((database) => database.name === "opencat_demo")).toBe(true);
+    });
   });
 });

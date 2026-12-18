@@ -95,6 +95,27 @@ export function App() {
     void loadConnections();
   }, [loadConnections]);
 
+  // Connections reported as connected on startup (for example after a backend
+  // reconnect or in browser mock mode) should have their schema cache warmed so
+  // the query database selector and explorer are immediately usable.
+  useEffect(() => {
+    const connectedIds = connections
+      .filter((connection) => statuses[connection.id] === "connected")
+      .map((connection) => connection.id);
+    for (const connectionId of connectedIds) {
+      const cached = useConnectionStore.getState().caches[connectionId]?.databases;
+      if (cached) continue;
+      void ipc
+        .listDatabases({ connectionId })
+        .then((databases) => {
+          useConnectionStore.getState().setDatabases(connectionId, databases);
+        })
+        .catch((error: unknown) => {
+          reportIpcError(error, "加载数据库列表失败");
+        });
+    }
+  }, [connections, statuses]);
+
   useEffect(() => {
     if (!useTabStore.getState().activeTabId && tabs.length > 0) {
       setActiveTab(tabs[tabs.length - 1]?.id ?? "");

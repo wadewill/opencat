@@ -55,6 +55,22 @@ describe("TableDataView", () => {
     expect(screen.getByTestId("table-data-grid").querySelectorAll("[data-testid^='grid-row-']").length).toBe(1);
   });
 
+  it("requests zero-based pages and renders the next page correctly", async () => {
+    const fetchSpy = vi.spyOn(ipc, "fetchTableData");
+    const tab = await setupTable("benchmark_10000");
+    render(<Harness tabId={tab.id} />);
+    await screen.findByText("1–100 / 10,000 行");
+    expect(fetchSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 0, pageSize: 100 }));
+
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await waitFor(() => expect(useTabStore.getState().tabs[0]).toMatchObject({ page: 1 }));
+    await waitFor(() =>
+      expect(fetchSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 1, pageSize: 100 })),
+    );
+    await screen.findByText("101–200 / 10,000 行");
+    fetchSpy.mockRestore();
+  });
+
   it("adds, edits rows, previews generated SQL, and commits", async () => {
     const tab = await setupTable();
     const applySpy = vi.spyOn(ipc, "applyTableChanges");

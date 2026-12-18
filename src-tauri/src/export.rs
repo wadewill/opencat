@@ -5,7 +5,7 @@
 //! numerics and represent binary values as `0x<hex>`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mysql_async::prelude::Queryable;
 use serde_json::Value as JsonValue;
@@ -212,6 +212,23 @@ fn infer_sql_table_name(sql: &str) -> Option<String> {
     }
 }
 
+fn expand_tilde_with_home(path: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home {
+        if path == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = path.strip_prefix("~/") {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn resolve_destination_path(path: &str) -> PathBuf {
+    let home = dirs::home_dir();
+    expand_tilde_with_home(path, home.as_deref())
+}
+
 pub async fn export_query_result_on(
     manager: &ConnectionManager,
     request: ExportRequest,
@@ -230,12 +247,13 @@ pub async fn export_query_result_on(
         request.null_as.as_deref(),
     )?;
 
-    let destination = request
+    let destination_input = request
         .destination_path
         .filter(|path| !path.trim().is_empty());
     let bytes_written = bytes.len() as u64;
-    if let Some(path) = destination.as_deref() {
-        let path_ref = Path::new(path);
+    let mut destination = None;
+    if let Some(path) = destination_input.as_deref() {
+        let path_ref = resolve_destination_path(path);
         if let Some(parent) = path_ref.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|error| {
@@ -246,8 +264,9 @@ pub async fn export_query_result_on(
                 })?;
             }
         }
-        atomic_write(path_ref, &bytes)
+        atomic_write(&path_ref, &bytes)
             .map_err(|error| AppError::export_failed(error.message().to_string()))?;
+        destination = Some(path_ref.to_string_lossy().into_owned());
     }
 
     let row_count = table.rows.len() as u64;
@@ -393,6 +412,27 @@ mod tests {
             Some("users")
         );
         assert_eq!(infer_sql_table_name("UPDATE t SET a=1"), None);
+    }
+
+    #[test]
+    fn expands_tilde_export_paths_without_touching_literal_paths() {
+        let home = Path::new("/Users/example");
+        assert_eq!(
+            expand_tilde_with_home("~/Downloads/export.csv", Some(home)),
+            PathBuf::from("/Users/example/Downloads/export.csv")
+        );
+        assert_eq!(
+            expand_tilde_with_home("~", Some(home)),
+            PathBuf::from("/Users/example")
+        );
+        assert_eq!(
+            expand_tilde_with_home("/tmp/export.csv", Some(home)),
+            PathBuf::from("/tmp/export.csv")
+        );
+        assert_eq!(
+            expand_tilde_with_home("relative/export.csv", Some(home)),
+            PathBuf::from("relative/export.csv")
+        );
     }
 
     #[test]

@@ -1001,9 +1001,11 @@ pub async fn fetch_table_data_on(
         }
     }
 
-    let page = request.page.max(1);
+    // The IPC contract uses zero-based pages (page 0 is the first page), matching
+    // the React workbench and mock server.
+    let page = request.page;
     let page_size = request.page_size.clamp(1, 5000);
-    let offset = u64::from(page.saturating_sub(1)).saturating_mul(u64::from(page_size));
+    let offset = u64::from(page).saturating_mul(u64::from(page_size));
     let qualified = format!("{}.{}", quote_ident(&schema)?, quote_ident(&request.table)?);
     let where_clause = request
         .where_clause
