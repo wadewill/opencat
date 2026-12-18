@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "OpenCat",
+        "title": "OpenCat — MySQL Desktop Client",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
@@ -29,12 +29,51 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "OpenCat",
+    "copyright": "Copyright © 2026 OpenCat",
+    "category": "DeveloperTool",
+    "shortDescription": "A fast, native MySQL desktop client",
+    "longDescription": "OpenCat is a native Rust + Tauri v2 MySQL desktop client with a Navicat-style SQL workbench, object explorer, virtualized data grid, table structure designer, and encrypted local storage.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "hardenedRuntime": true,
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 420
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 190
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 190
+        }
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "allowDowngrades": false,
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": false,
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": ["en-US", "zh-CN"]
+      }
+    }
   }
 }

@@ -291,6 +291,156 @@ const GridCell = memo(function GridCell({
   );
 });
 
+
+interface GridRowProps {
+  rowIndex: number;
+  start: number;
+  isStatic: boolean;
+  row: CellValue[];
+  stateKey: string;
+  columnsWithKeys: Array<{ column: QueryColumn; key: string; index: number }>;
+  columnWidths: Record<string, number>;
+  duplicateColumnNames: Set<string>;
+  editable: boolean;
+  showRowNumbers: boolean;
+  totalWidth: number;
+  selected: boolean;
+  rowState: "inserted" | "updated" | "deleted" | "none";
+  editedColumns: Set<number> | null;
+  editTarget: CellEditTarget | null;
+  editDraft: string;
+  editError: string | null;
+  onSelect: (index: number) => void;
+  onStartEdit: (rowIndex: number, columnIndex: number) => void;
+  onDraftChange: (value: string) => void;
+  onCommit: () => void;
+  onCancel: () => void;
+  onSetNull: () => void;
+  onSetEmpty: () => void;
+  onInspect: (rowIndex: number, columnIndex: number) => void;
+}
+
+const GridRow = memo(function GridRow({
+  rowIndex,
+  start,
+  isStatic,
+  row,
+  stateKey,
+  columnsWithKeys,
+  columnWidths,
+  duplicateColumnNames,
+  editable,
+  showRowNumbers,
+  totalWidth,
+  selected,
+  rowState,
+  editedColumns,
+  editTarget,
+  editDraft,
+  editError,
+  onSelect,
+  onStartEdit,
+  onDraftChange,
+  onCommit,
+  onCancel,
+  onSetNull,
+  onSetEmpty,
+  onInspect,
+}: GridRowProps) {
+  void stateKey;
+  return (
+    <div
+      role="row"
+      aria-rowindex={rowIndex + 2}
+      data-index={rowIndex}
+      data-testid={`grid-row-${rowIndex}`}
+      onClick={() => onSelect(rowIndex)}
+      style={{
+        position: isStatic ? "relative" : "absolute",
+        top: 0,
+        transform: isStatic ? undefined : `translateY(${start}px)`,
+        width: `${totalWidth}px`,
+        height: `${ROW_HEIGHT}px`,
+      }}
+      className={cn(
+        "group flex items-stretch border-b border-line/70 text-[12px]",
+        rowIndex % 2 === 1 ? "bg-raised/20" : "bg-surface",
+        selected && "bg-accent/[0.08]",
+        rowState === "inserted" && "bg-success/10 hover:bg-success/15",
+        rowState === "updated" && "bg-warning/10 hover:bg-warning/15",
+        rowState === "deleted" && "bg-danger/10 line-through opacity-70 hover:bg-danger/15",
+      )}
+    >
+      {showRowNumbers ? (
+        <div
+          className="flex shrink-0 items-center justify-end border-r border-line/70 px-2 font-mono text-[10px] text-muted"
+          style={{ width: `${ROW_INDEX_WIDTH}px`, minWidth: `${ROW_INDEX_WIDTH}px`, maxWidth: `${ROW_INDEX_WIDTH}px`, flex: "0 0 auto" }}
+        >
+          {rowIndex + 1}
+        </div>
+      ) : null}
+      {columnsWithKeys.map(({ column, key, index: columnIndex }) => {
+        const value = row[columnIndex] ?? { kind: "null" };
+        const width = columnWidths[key] ?? 140;
+        const isEditing = editTarget?.rowIndex === rowIndex && editTarget.columnIndex === columnIndex;
+        return (
+          <GridCell
+            key={key}
+            value={value}
+            column={column}
+            width={width}
+            isEdited={editedColumns?.has(columnIndex) ?? false}
+            isEditing={isEditing}
+            editDraft={isEditing ? editDraft : ""}
+            editError={isEditing ? editError : null}
+            editable={editable}
+            rowIndex={rowIndex}
+            columnIndex={columnIndex}
+            testId={`cell-${rowIndex}-${column.name}${duplicateColumnNames.has(column.name) ? `-${columnIndex}` : ""}`}
+            onStartEdit={onStartEdit}
+            onDraftChange={onDraftChange}
+            onCommit={onCommit}
+            onCancel={onCancel}
+            onSetNull={onSetNull}
+            onSetEmpty={onSetEmpty}
+            onInspect={onInspect}
+          />
+        );
+      })}
+    </div>
+  );
+}, areGridRowsEqual);
+
+function areGridRowsEqual(previous: GridRowProps, next: GridRowProps): boolean {
+  return (
+    previous.rowIndex === next.rowIndex &&
+    previous.start === next.start &&
+    previous.isStatic === next.isStatic &&
+    previous.row === next.row &&
+    previous.columnsWithKeys === next.columnsWithKeys &&
+    previous.columnWidths === next.columnWidths &&
+    previous.duplicateColumnNames === next.duplicateColumnNames &&
+    previous.editable === next.editable &&
+    previous.showRowNumbers === next.showRowNumbers &&
+    previous.totalWidth === next.totalWidth &&
+    previous.selected === next.selected &&
+    previous.rowState === next.rowState &&
+    previous.editedColumns === next.editedColumns &&
+    previous.editDraft === next.editDraft &&
+    previous.editError === next.editError &&
+    previous.onSelect === next.onSelect &&
+    previous.onStartEdit === next.onStartEdit &&
+    previous.onDraftChange === next.onDraftChange &&
+    previous.onCommit === next.onCommit &&
+    previous.onCancel === next.onCancel &&
+    previous.onSetNull === next.onSetNull &&
+    previous.onSetEmpty === next.onSetEmpty &&
+    previous.onInspect === next.onInspect &&
+    (previous.editTarget?.rowIndex === next.editTarget?.rowIndex &&
+      previous.editTarget?.columnIndex === next.editTarget?.columnIndex)
+  );
+}
+
 export function DataGrid({
   columns,
   rows,
@@ -332,6 +482,8 @@ export function DataGrid({
   }, [columnsWithKeys, defaults]);
 
   const [editTarget, setEditTarget] = useState<CellEditTarget | null>(null);
+  const [scrolling, setScrolling] = useState(false);
+  const scrollEndTimer = useRef<number | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [editError, setEditError] = useState<string | null>(null);
   const [inspectorTarget, setInspectorTarget] = useState<CellEditTarget | null>(null);
@@ -339,6 +491,22 @@ export function DataGrid({
   const [inspectorError, setInspectorError] = useState<string | null>(null);
 
   const resizingRef = useRef<{ key: string; startX: number; startWidth: number } | null>(null);
+
+  useEffect(
+    () => () => {
+      if (scrollEndTimer.current !== null) window.clearTimeout(scrollEndTimer.current);
+    },
+    [],
+  );
+
+  const handleGridScroll = useCallback((): void => {
+    setScrolling(true);
+    if (scrollEndTimer.current !== null) window.clearTimeout(scrollEndTimer.current);
+    scrollEndTimer.current = window.setTimeout(() => {
+      scrollEndTimer.current = null;
+      setScrolling(false);
+    }, 140);
+  }, []);
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent): void => {
@@ -453,6 +621,29 @@ export function DataGrid({
     [editTarget, onCellEdit],
   );
 
+  const handleSelectRow = useCallback(
+    (index: number): void => {
+      onSelectRow?.(index);
+    },
+    [onSelectRow],
+  );
+
+  const handleDraftChange = useCallback((next: string): void => {
+    setEditDraft(next);
+    setEditError(null);
+  }, []);
+
+  const handleSetNull = useCallback((): void => {
+    commitSpecial({ kind: "null" });
+  }, [commitSpecial]);
+
+  const handleSetEmpty = useCallback((): void => {
+    if (!editTarget || !onCellEdit) return;
+    const column = columns[editTarget.columnIndex];
+    if (!column) return;
+    commitSpecial(parseInputToCell(column, ""));
+  }, [columns, commitSpecial, editTarget, onCellEdit]);
+
   const cancelEdit = useCallback((): void => {
     setEditTarget(null);
     setEditError(null);
@@ -537,6 +728,21 @@ export function DataGrid({
     setInspectorError(null);
   };
 
+  const editedColumnsByRow = useMemo(() => {
+    const map = new Map<number, Set<number>>();
+    if (!updatedCells || updatedCells.size === 0) return map;
+    for (const entry of updatedCells) {
+      const [rowPart, columnPart] = entry.split(":");
+      const rowIndex = Number(rowPart);
+      const columnIndex = Number(columnPart);
+      if (!Number.isFinite(rowIndex) || !Number.isFinite(columnIndex)) continue;
+      const set = map.get(rowIndex) ?? new Set<number>();
+      set.add(columnIndex);
+      map.set(rowIndex, set);
+    }
+    return map;
+  }, [updatedCells]);
+
   return (
     <div
       ref={scrollRef}
@@ -545,13 +751,17 @@ export function DataGrid({
       aria-rowcount={rows.length + 1}
       aria-colcount={columns.length + (showRowNumbers ? 1 : 0)}
       data-testid={testId}
+      onScroll={handleGridScroll}
       className={cn("relative min-w-0 overflow-auto bg-surface outline-none", className)}
       style={{ height }}
     >
       <div style={{ width: `${totalWidth}px`, minWidth: "100%" }}>
         <div
           role="row"
-          className="sticky top-0 z-20 flex items-stretch border-b border-line bg-raised/95 backdrop-blur-sm"
+          className={cn(
+            "sticky top-0 z-20 flex items-stretch border-b border-line bg-raised",
+            !scrolling && "backdrop-blur-sm",
+          )}
           style={{ height: `${HEADER_HEIGHT}px`, width: `${totalWidth}px` }}
         >
           {showRowNumbers ? (
@@ -624,71 +834,36 @@ export function DataGrid({
               const row = rows[virtualRow.index] ?? [];
               const meta = rowMeta?.[virtualRow.index];
               const rowState = meta?.kind ?? "none";
+              const selected = selectedRowIndex === virtualRow.index;
               return (
-                <div
+                <GridRow
                   key={virtualRow.key}
-                  role="row"
-                  aria-rowindex={virtualRow.index + 2}
-                  data-index={virtualRow.index}
-                  data-testid={`grid-row-${virtualRow.index}`}
-                  ref={virtualRow.isStatic ? undefined : virtualizer.measureElement}
-                  onClick={() => onSelectRow?.(virtualRow.index)}
-                  style={{
-                    position: virtualRow.isStatic ? "relative" : "absolute",
-                    top: 0,
-                    transform: virtualRow.isStatic ? undefined : `translateY(${virtualRow.start}px)`,
-                    width: `${totalWidth}px`,
-                    height: `${ROW_HEIGHT}px`,
-                  }}
-                  className={cn(
-                    "group flex items-stretch border-b border-line/70 text-[12px] transition-colors",
-                    virtualRow.index % 2 === 1 ? "bg-raised/20" : "bg-surface",
-                    selectedRowIndex === virtualRow.index && "bg-accent/[0.08]",
-                    rowState === "inserted" && "bg-success/10 hover:bg-success/15",
-                    rowState === "updated" && "bg-warning/10 hover:bg-warning/15",
-                    rowState === "deleted" && "bg-danger/10 line-through opacity-70 hover:bg-danger/15",
-                  )}
-                >
-                  {showRowNumbers ? (
-                    <div
-                      className="flex shrink-0 items-center justify-end border-r border-line/70 px-2 font-mono text-[10px] text-muted"
-                      style={{ width: `${ROW_INDEX_WIDTH}px`, minWidth: `${ROW_INDEX_WIDTH}px`, maxWidth: `${ROW_INDEX_WIDTH}px`, flex: "0 0 auto" }}
-                    >
-                      {virtualRow.index + 1}
-                    </div>
-                  ) : null}
-                  {columnsWithKeys.map(({ column, key, index: columnIndex }) => {
-                    const value = row[columnIndex] ?? { kind: "null" };
-                    const width = columnWidths[key] ?? 140;
-                    const isEditing = editTarget?.rowIndex === virtualRow.index && editTarget.columnIndex === columnIndex;
-                    return (
-                      <GridCell
-                        key={key}
-                        value={value}
-                        column={column}
-                        width={width}
-                        isEdited={updatedCells?.has(`${virtualRow.index}:${columnIndex}`) ?? false}
-                        isEditing={isEditing}
-                        editDraft={isEditing ? editDraft : ""}
-                        editError={isEditing ? editError : null}
-                        editable={editable}
-                        rowIndex={virtualRow.index}
-                        columnIndex={columnIndex}
-                        testId={`cell-${virtualRow.index}-${column.name}${duplicateColumnNames.has(column.name) ? `-${columnIndex}` : ""}`}
-                        onStartEdit={openEditor}
-                        onDraftChange={(next) => {
-                          setEditDraft(next);
-                          setEditError(null);
-                        }}
-                        onCommit={commitEdit}
-                        onCancel={cancelEdit}
-                        onSetNull={() => commitSpecial({ kind: "null" })}
-                        onSetEmpty={() => commitSpecial(parseInputToCell(column, ""))}
-                        onInspect={handleInspect}
-                      />
-                    );
-                  })}
-                </div>
+                  rowIndex={virtualRow.index}
+                  start={virtualRow.start}
+                  isStatic={virtualRow.isStatic}
+                  row={row}
+                  stateKey={`${rowState}:${selected ? 1 : 0}`}
+                  columnsWithKeys={columnsWithKeys}
+                  columnWidths={columnWidths}
+                  duplicateColumnNames={duplicateColumnNames}
+                  editable={editable}
+                  showRowNumbers={showRowNumbers}
+                  totalWidth={totalWidth}
+                  selected={selected}
+                  rowState={rowState}
+                  editedColumns={editedColumnsByRow.get(virtualRow.index) ?? null}
+                  editTarget={editTarget}
+                  editDraft={editDraft}
+                  editError={editError}
+                  onSelect={handleSelectRow}
+                  onStartEdit={openEditor}
+                  onDraftChange={handleDraftChange}
+                  onCommit={commitEdit}
+                  onCancel={cancelEdit}
+                  onSetNull={handleSetNull}
+                  onSetEmpty={handleSetEmpty}
+                  onInspect={handleInspect}
+                />
               );
             })
           )}

@@ -1324,7 +1324,7 @@ async fn multi_query_errors_and_query_cancellation() {
     assert_eq!(wire["mysqlErrno"], 1064);
     assert_eq!(wire["sqlState"], "42000");
 
-    // Cancellation: SLEEP(10) must be interrupted in well under 3 seconds.
+    // Cancellation: SLEEP(20) must be interrupted in well under 3 seconds.
     let cancel_manager = std::sync::Arc::new(manager);
     let cancel_manager_task = cancel_manager.clone();
     let connection_id = config.id.clone();
@@ -1335,7 +1335,7 @@ async fn multi_query_errors_and_query_cancellation() {
                 connection_id: connection_id.clone(),
                 query_id: "cancel-it".to_string(),
                 schema: Some("opencat_test".to_string()),
-                sql: "SELECT SLEEP(10)".to_string(),
+                sql: "SELECT SLEEP(20)".to_string(),
                 max_rows: None,
                 timeout_ms: None,
             },
@@ -1367,7 +1367,7 @@ async fn multi_query_errors_and_query_cancellation() {
         .expect("cancelled query must return within 3 seconds")
         .expect("task should not panic");
     let cancel_elapsed = cancel_started.elapsed();
-    println!("cancel_query interrupted SELECT SLEEP(10) in {cancel_elapsed:?}");
+    println!("cancel_query interrupted SELECT SLEEP(20) in {cancel_elapsed:?}");
     assert!(cancel_elapsed < Duration::from_secs(3));
     let cancel_error = outcome.expect_err("cancelled query should return an error");
     assert_eq!(cancel_error.code(), ErrorCode::QueryCancelled);
@@ -2925,6 +2925,521 @@ async fn get_conn_never_serves_stale_live_configuration() {
     schema::drop_database_on(&manager, &config.id, &empty_db)
         .await
         .expect("drop empty schema");
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn full_stack_types_duplicate_columns_geometry_and_disconnect_isolation() {
+    let (manager, dir, config) = create_manager().await;
+
+    // 1. Duplicate result-column names are preserved verbatim; UI disambiguates keys.
+    let duplicate = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: format!("dup-{}", Uuid::new_v4()),
+            schema: Some("opencat_test".to_string()),
+            sql: "SELECT 1 AS id, 2 AS id, NULL AS id, '' AS id".to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect("duplicate columns query");
+    let result = &duplicate.results[0];
+    assert_eq!(result.columns.len(), 4);
+    assert!(result.columns.iter().all(|column| column.name == "id"));
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0][0],
+        CellValue::Number {
+            value: "1".to_string()
+        }
+    );
+    assert_eq!(
+        result.rows[0][1],
+        CellValue::Number {
+            value: "2".to_string()
+        }
+    );
+    assert_eq!(result.rows[0][2], CellValue::Null);
+    assert_eq!(
+        result.rows[0][3],
+        CellValue::Text {
+            value: String::new()
+        }
+    );
+
+    // 2. GEOMETRY, BIT, BLOB, invalid UTF-8 text, JSON, BIGINT UNSIGNED, DECIMAL,
+    //    DATETIME micros, and emoji/rare-CJK round-trip through query + codec.
+    let all_types = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: format!("types-{}", Uuid::new_v4()),
+            schema: Some("opencat_test".to_string()),
+            sql: "SELECT ST_GeomFromText('POINT(1 2)') AS geo, b'10100101' AS bits, \
+                  UNHEX('00FF80') AS raw, CAST(0xC328 AS CHAR CHARACTER SET utf8mb4) AS bad_utf8, \
+                  CAST('{\"k\":\"值🚀\"}' AS JSON) AS doc, CAST(18446744073709551615 AS UNSIGNED) AS big, \
+                  CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)) AS dec_val, \
+                  CAST('2026-12-18 23:59:58.123456' AS DATETIME(6)) AS dt, \
+                  '𠀀𠮷🚀' AS rare, NULL AS n, '' AS empty_str"
+                .to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect("all MySQL types query");
+    let row = &all_types.results[0].rows[0];
+    let columns = &all_types.results[0].columns;
+    let cell = |name: &str| row_cell(row, column_index(columns, name));
+    assert!(matches!(cell("geo"), CellValue::Bytes { hex, .. } if !hex.is_empty()));
+    assert!(matches!(cell("bits"), CellValue::Bytes { hex, .. } if hex == "a5"));
+    assert!(matches!(cell("raw"), CellValue::Bytes { hex, .. } if hex == "00ff80"));
+    // MySQL 8 sanitizes invalid UTF-8 during CAST; binary bytes stay exact hex.
+    assert!(matches!(cell("bad_utf8"), CellValue::Text { value } if value.is_empty()));
+    assert!(matches!(cell("doc"), CellValue::Json { value } if value.contains("值🚀")));
+    assert_eq!(
+        cell("big"),
+        &CellValue::Number {
+            value: "18446744073709551615".to_string()
+        }
+    );
+    assert_eq!(
+        cell("dec_val"),
+        &CellValue::Number {
+            value: "12345678901234567890.1234567890".to_string()
+        }
+    );
+    assert_eq!(
+        cell("dt"),
+        &CellValue::Text {
+            value: "2026-12-18 23:59:58.123456".to_string()
+        }
+    );
+    assert_eq!(
+        cell("rare"),
+        &CellValue::Text {
+            value: "𠀀𠮷🚀".to_string()
+        }
+    );
+    assert_eq!(cell("n"), &CellValue::Null);
+    assert_eq!(
+        cell("empty_str"),
+        &CellValue::Text {
+            value: String::new()
+        }
+    );
+
+    // 3. Read-only mode rejects every DDL command (CREATE/ALTER/DROP table and DB),
+    //    inline mutations, and write-bearing exports.
+    let ro_id = format!("ro-types-{}", Uuid::new_v4());
+    manager
+        .save_connection(SaveConnectionRequest {
+            id: Some(ro_id.clone()),
+            name: "RO DDL".to_string(),
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            password: config.password.clone(),
+            database: Some("opencat_test".to_string()),
+            ssl_mode: SslMode::Disabled,
+            connect_timeout_secs: 10,
+            read_only: true,
+            color: None,
+        })
+        .await
+        .expect("save ro");
+    manager
+        .connect_connection(&ro_id)
+        .await
+        .expect("connect ro");
+    let alter_err = schema::alter_table_on(
+        &manager,
+        AlterTableRequest {
+            connection_id: ro_id.clone(),
+            schema: Some("opencat_test".to_string()),
+            table: "users_cjk".to_string(),
+            operations: vec![AlterTableOp::SetComment {
+                comment: "blocked".to_string(),
+            }],
+        },
+    )
+    .await
+    .expect_err("ro alter_table must fail");
+    assert_eq!(alter_err.code(), ErrorCode::ReadOnly);
+    let drop_table_err = schema::drop_table_on(
+        &manager,
+        TableRefRequest {
+            connection_id: ro_id.clone(),
+            schema: "opencat_test".to_string(),
+            table: "no_pk_log".to_string(),
+        },
+    )
+    .await
+    .expect_err("ro drop_table must fail");
+    assert_eq!(drop_table_err.code(), ErrorCode::ReadOnly);
+    let insert_err = schema::apply_table_changes_on(
+        &manager,
+        ApplyChangesRequest {
+            connection_id: ro_id.clone(),
+            schema: Some("opencat_test".to_string()),
+            table: "users_cjk".to_string(),
+            mutations: vec![RowMutation::Insert {
+                values: BTreeMap::from([
+                    (
+                        "name".to_string(),
+                        CellValue::Text {
+                            value: "blocked".to_string(),
+                        },
+                    ),
+                    (
+                        "status".to_string(),
+                        CellValue::Text {
+                            value: "blocked".to_string(),
+                        },
+                    ),
+                ]),
+            }],
+            preview_only: false,
+        },
+    )
+    .await
+    .expect_err("ro insert must fail");
+    assert_eq!(insert_err.code(), ErrorCode::ReadOnly);
+
+    // 4. Disconnect tears down the live pool; an old handle must never serve queries.
+    let old_handle = manager.get_conn(&config.id).await.expect("old handle");
+    drop(old_handle);
+    manager
+        .disconnect_connection(&config.id)
+        .await
+        .expect("disconnect");
+    assert_eq!(
+        manager
+            .get_connection_status(&config.id)
+            .await
+            .expect("status"),
+        ConnectionStatus::Disconnected
+    );
+    assert!(
+        manager.get_conn(&config.id).await.is_err(),
+        "disconnected pool must reject new handles"
+    );
+    // Reconnect creates a fresh pool and reads stay intact.
+    manager
+        .connect_connection(&config.id)
+        .await
+        .expect("reconnect");
+    let after = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: format!("reconnect-{}", Uuid::new_v4()),
+            schema: Some("opencat_test".to_string()),
+            sql: "SELECT COUNT(*) AS total FROM users_cjk".to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect("query after reconnect");
+    assert_eq!(
+        after.results[0].rows[0][0],
+        CellValue::Number {
+            value: "7".to_string()
+        }
+    );
+
+    manager.disconnect_connection(&ro_id).await.ok();
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn disconnect_does_not_block_on_active_long_query() {
+    let (manager, dir, config) = create_manager().await;
+    let manager = std::sync::Arc::new(manager);
+
+    let query_manager = manager.clone();
+    let connection_id = config.id.clone();
+    let task = tokio::spawn(async move {
+        query::execute_multi_query_on(
+            &query_manager,
+            MultiQueryRequest {
+                connection_id,
+                query_id: "disconnect-active-sleep".to_string(),
+                schema: Some("opencat_test".to_string()),
+                sql: "SELECT SLEEP(15)".to_string(),
+                max_rows: None,
+                timeout_ms: None,
+            },
+        )
+        .await
+    });
+
+    // Wait until the query is registered on a real MySQL connection.
+    let wait_started = Instant::now();
+    while wait_started.elapsed() < Duration::from_secs(5) {
+        if manager
+            .active_queries()
+            .find("disconnect-active-sleep")
+            .is_some_and(|active| active.mysql_conn_id != 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let disconnect_started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        manager.disconnect_connection(&config.id),
+    )
+    .await;
+    let elapsed = disconnect_started.elapsed();
+    println!("disconnect with active SLEEP(15) returned in {elapsed:?}");
+    assert!(
+        result.is_ok(),
+        "disconnect must not wait for a checked-out connection"
+    );
+    assert!(
+        result.unwrap().is_ok(),
+        "disconnect must succeed while a query is active"
+    );
+    assert_eq!(
+        manager
+            .get_connection_status(&config.id)
+            .await
+            .expect("status after disconnect"),
+        ConnectionStatus::Disconnected
+    );
+
+    // Abort the local task so the test exits promptly regardless of pool teardown.
+    task.abort();
+    let _ = task.await;
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn multi_query_reports_affected_rows_timing_and_mysql_warnings() {
+    let (manager, dir, config) = create_manager().await;
+    let scratch_db = format!("opencat_tmp_warn_{}", Uuid::new_v4().simple());
+    schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: config.id.clone(),
+            name: scratch_db.clone(),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+        },
+    )
+    .await
+    .expect("create warning scratch schema");
+    schema::create_table_on(
+        &manager,
+        CreateTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(scratch_db.clone()),
+            table: "items".to_string(),
+            columns: vec![
+                ColumnDefinition {
+                    name: "id".to_string(),
+                    column_type: "INT".to_string(),
+                    nullable: false,
+                    default_value: None,
+                    auto_increment: false,
+                    primary_key: true,
+                    unique: false,
+                    comment: None,
+                },
+                ColumnDefinition {
+                    name: "label".to_string(),
+                    column_type: "VARCHAR(32)".to_string(),
+                    nullable: false,
+                    default_value: None,
+                    auto_increment: false,
+                    primary_key: false,
+                    unique: false,
+                    comment: None,
+                },
+            ],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+            comment: None,
+        },
+    )
+    .await
+    .expect("create warning scratch table");
+
+    let response = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: format!("warn-{}", Uuid::new_v4()),
+            schema: Some(scratch_db.clone()),
+            sql: "INSERT INTO items (id, label) VALUES (1, 'a'), (2, 'b'); \
+                  UPDATE items SET label = 'c' WHERE id = 1; \
+                  SELECT CAST('not-a-number' AS UNSIGNED) AS bad_num;"
+                .to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect("multi statement with warning");
+    assert_eq!(response.results.len(), 3);
+    assert_eq!(response.results[0].affected_rows, 2);
+    assert_eq!(response.results[1].affected_rows, 1);
+    assert_eq!(response.results[2].row_count, 1);
+    assert_eq!(
+        response.results[2].rows[0][0],
+        CellValue::Number {
+            value: "0".to_string()
+        }
+    );
+    assert!(
+        response.results[2]
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("warning")),
+        "MySQL warning count should be surfaced: {:?}",
+        response.results[2].warnings
+    );
+    assert!(response
+        .results
+        .iter()
+        .all(|item| item.execution_time_ms < 10_000));
+    assert!(response.total_execution_time_ms < 10_000);
+    assert!(response
+        .results
+        .iter()
+        .all(|item| item.statement.as_deref().is_some()));
+
+    // Foreign keys can be added and dropped as ALTER TABLE operations.
+    schema::create_table_on(
+        &manager,
+        CreateTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(scratch_db.clone()),
+            table: "parents".to_string(),
+            columns: vec![ColumnDefinition {
+                name: "id".to_string(),
+                column_type: "INT".to_string(),
+                nullable: false,
+                default_value: None,
+                auto_increment: false,
+                primary_key: true,
+                unique: false,
+                comment: None,
+            }],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+            comment: None,
+        },
+    )
+    .await
+    .expect("create parent table");
+    schema::create_table_on(
+        &manager,
+        CreateTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(scratch_db.clone()),
+            table: "children".to_string(),
+            columns: vec![
+                ColumnDefinition {
+                    name: "id".to_string(),
+                    column_type: "INT".to_string(),
+                    nullable: false,
+                    default_value: None,
+                    auto_increment: false,
+                    primary_key: true,
+                    unique: false,
+                    comment: None,
+                },
+                ColumnDefinition {
+                    name: "parent_id".to_string(),
+                    column_type: "INT".to_string(),
+                    nullable: true,
+                    default_value: None,
+                    auto_increment: false,
+                    primary_key: false,
+                    unique: false,
+                    comment: None,
+                },
+            ],
+            indexes: vec![IndexSchema {
+                name: "idx_child_parent".to_string(),
+                columns: vec!["parent_id".to_string()],
+                unique: false,
+                primary: false,
+                index_type: "BTREE".to_string(),
+                cardinality: None,
+                comment: None,
+            }],
+            foreign_keys: Vec::new(),
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+            comment: None,
+        },
+    )
+    .await
+    .expect("create child table");
+    let with_fk = schema::alter_table_on(
+        &manager,
+        AlterTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(scratch_db.clone()),
+            table: "children".to_string(),
+            operations: vec![AlterTableOp::AddForeignKey {
+                foreign_key: ForeignKeyDefinition {
+                    name: Some("fk_children_parent".to_string()),
+                    columns: vec!["parent_id".to_string()],
+                    referenced_schema: Some(scratch_db.clone()),
+                    referenced_table: "parents".to_string(),
+                    referenced_columns: vec!["id".to_string()],
+                    on_update: Some("CASCADE".to_string()),
+                    on_delete: Some("SET NULL".to_string()),
+                },
+            }],
+        },
+    )
+    .await
+    .expect("add foreign key");
+    assert!(with_fk
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.name == "fk_children_parent"));
+    let without_fk = schema::alter_table_on(
+        &manager,
+        AlterTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(scratch_db.clone()),
+            table: "children".to_string(),
+            operations: vec![AlterTableOp::DropForeignKey {
+                name: "fk_children_parent".to_string(),
+            }],
+        },
+    )
+    .await
+    .expect("drop foreign key");
+    assert!(without_fk
+        .foreign_keys
+        .iter()
+        .all(|fk| fk.name != "fk_children_parent"));
+
+    schema::drop_database_on(&manager, &config.id, &scratch_db)
+        .await
+        .expect("drop warning scratch schema");
     manager.disconnect_connection(&config.id).await.ok();
     cleanup_dir(dir);
 }

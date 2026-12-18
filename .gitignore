@@ -38,3 +38,7 @@ src-tauri/binaries/
 # Machine-specific Cargo registry mirror overrides
 .cargo/config.toml
 .cargo/config
+
+# T7 local binary release artifacts stay out of git (text metrics and screenshots are committed)
+artifacts/t7/*.dmg
+artifacts/t7/*.app

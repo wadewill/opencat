@@ -284,7 +284,7 @@ impl ConnectionManager {
                     connections.remove(connection_id)
                 };
                 if let Some(live) = removed {
-                    let _ = live.pool.disconnect().await;
+                    spawn_pool_disconnect(live.pool);
                 }
                 self.set_transient_status(connection_id, ConnectionStatus::Error)
                     .await;
@@ -305,20 +305,21 @@ impl ConnectionManager {
             )
         };
         if let Some(old) = old {
-            let _ = old.pool.disconnect().await;
+            spawn_pool_disconnect(old.pool);
         }
         self.clear_transient_status(connection_id).await;
         Ok(ConnectionStatus::Connected)
     }
 
     pub async fn disconnect_connection(&self, connection_id: &str) -> AppResult<()> {
+        self.active_queries.invalidate_connection(connection_id);
         let live = {
             let mut connections = self.connections.write().await;
             connections.remove(connection_id)
         };
         self.clear_transient_status(connection_id).await;
         if let Some(live) = live {
-            let _ = live.pool.disconnect().await;
+            spawn_pool_disconnect(live.pool);
         }
         Ok(())
     }
@@ -406,7 +407,7 @@ impl ConnectionManager {
                     connections.remove(&config.id)
                 };
                 if let Some(live) = removed {
-                    let _ = live.pool.disconnect().await;
+                    spawn_pool_disconnect(live.pool);
                 }
                 self.set_transient_status(&config.id, ConnectionStatus::Error)
                     .await;
@@ -426,7 +427,7 @@ impl ConnectionManager {
             )
         };
         if let Some(old) = old {
-            let _ = old.pool.disconnect().await;
+            spawn_pool_disconnect(old.pool);
         }
         self.clear_transient_status(&config.id).await;
         Ok(conn)
@@ -761,6 +762,18 @@ pub async fn test_connection_request(
     request: TestConnectionRequest,
 ) -> AppResult<ConnectionTestResult> {
     test_connection(request.config).await
+}
+
+/// Tears a pool down off the request path. `mysql_async::Pool::disconnect()`
+/// waits for every checked-out connection to be returned, so awaiting it while
+/// a long-running query holds a connection would block disconnect/edit/reconnect
+/// commands and freeze the UI. Dropping the pool immediately removes it from
+/// the manager (preventing new checkouts); the background task then closes the
+/// sockets once active queries finish or are cancelled.
+fn spawn_pool_disconnect(pool: Pool) {
+    tokio::spawn(async move {
+        let _ = pool.disconnect().await;
+    });
 }
 
 #[cfg(test)]
