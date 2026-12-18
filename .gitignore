@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build output
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+
+# Test / coverage output
+coverage/
+
+# Local temp, logs and databases
+*.log
+*.tmp
+*.temp
+*.sqlite
+*.sqlite3
+*.db
+.env
+.env.local
+.env.*.local
+
+# Tauri bundled binaries
+src-tauri/binaries/
+
+# Machine-specific Cargo registry mirror overrides
+.cargo/config.toml
+.cargo/config

@@ -1,0 +1,96 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  --color-bg: 244 246 249;
+  --color-surface: 255 255 255;
+  --color-surface-raised: 241 244 248;
+  --color-border: 219 225 233;
+  --color-text: 15 23 42;
+  --color-text-muted: 89 102 122;
+  --color-accent: 14 116 144;
+  --color-accent-fg: 255 255 255;
+  --color-danger: 185 28 28;
+  --color-success: 21 128 61;
+  --color-warning: 180 83 9;
+  --color-selection: 186 230 253;
+  font-family:
+    "Inter",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei",
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-bg: 8 12 20;
+  --color-surface: 15 21 33;
+  --color-surface-raised: 24 33 49;
+  --color-border: 42 54 75;
+  --color-text: 226 232 240;
+  --color-text-muted: 148 163 184;
+  --color-accent: 34 211 238;
+  --color-accent-fg: 8 20 30;
+  --color-danger: 248 113 113;
+  --color-success: 74 222 128;
+  --color-warning: 251 191 36;
+  --color-selection: 21 94 117;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --color-bg: 8 12 20;
+    --color-surface: 15 21 33;
+    --color-surface-raised: 24 33 49;
+    --color-border: 42 54 75;
+    --color-text: 226 232 240;
+    --color-text-muted: 148 163 184;
+    --color-accent: 34 211 238;
+    --color-accent-fg: 8 20 30;
+    --color-danger: 248 113 113;
+    --color-success: 74 222 128;
+    --color-warning: 251 191 36;
+    --color-selection: 21 94 117;
+  }
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background: rgb(var(--color-bg));
+  color: rgb(var(--color-text));
+  font-family: inherit;
+}
+
+::selection {
+  background: rgb(var(--color-selection));
+}
+
+.font-mono {
+  font-family:
+    "JetBrains Mono",
+    "SF Mono",
+    "SFMono-Regular",
+    Menlo,
+    Monaco,
+    Consolas,
+    "PingFang SC",
+    "Hiragino Sans GB",
+    monospace;
+}
