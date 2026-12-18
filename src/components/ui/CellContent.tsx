@@ -1,0 +1,78 @@
+import { Braces } from "lucide-react";
+
+import { cellText, cn, safeJsonPretty } from "../../lib/utils";
+import type { CellValue } from "../../types/ipc";
+
+interface CellContentProps {
+  value: CellValue;
+  compact?: boolean;
+}
+
+export function CellContent({ value, compact = false }: CellContentProps) {
+  switch (value.kind) {
+    case "null":
+      return (
+        <span className="inline-flex items-center rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] font-medium italic tracking-wide text-muted/80">
+          NULL
+        </span>
+      );
+    case "text":
+      if (value.value === "") {
+        return (
+          <span className="inline-flex items-center rounded border border-dashed border-line px-1.5 py-0.5 font-mono text-[10px] italic text-muted/60" title="空字符串 (empty string)">
+            &quot;&quot;
+          </span>
+        );
+      }
+      return (
+        <span className="block truncate text-ink" title={compact ? undefined : value.value}>
+          {value.value}
+        </span>
+      );
+    case "number":
+      return (
+        <span className="block w-full truncate text-right font-mono tabular-nums text-ink" title={value.value}>
+          {value.value}
+        </span>
+      );
+    case "bool":
+      return (
+        <span
+          className={cn(
+            "inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold",
+            value.value
+              ? "bg-success/15 text-success"
+              : "bg-raised text-muted",
+          )}
+        >
+          {value.value ? "TRUE" : "FALSE"}
+        </span>
+      );
+    case "json": {
+      const parsed = safeJsonPretty(value.value);
+      const preview = parsed.valid ? JSON.stringify(JSON.parse(value.value)) : value.value.replace(/\s+/g, " ");
+      return (
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={value.value}>
+          <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-accent/10 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-accent">
+            <Braces size={9} />
+            JSON
+          </span>
+          <span className="truncate font-mono text-[11px] text-ink/90">{preview}</span>
+        </span>
+      );
+    }
+    case "bytes":
+      return (
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={value.hex}>
+          <span className="inline-flex shrink-0 items-center rounded bg-warning/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-warning">
+            BLOB ({value.byteLen} B)
+          </span>
+          <span className="truncate font-mono text-[11px] uppercase text-muted">{value.preview}</span>
+        </span>
+      );
+  }
+}
+
+export function CellTitle({ value }: { value: CellValue }) {
+  return cellText(value);
+}
