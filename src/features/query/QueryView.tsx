@@ -23,6 +23,7 @@ import { ExportModal } from "../../components/ExportModal";
 import { Button } from "../../components/ui/Button";
 import { Modal } from "../../components/ui/Modal";
 import { formatDateTime, formatDuration, formatNumber, isEditableTarget } from "../../lib/utils";
+import { isReadOnlySql } from "../../lib/sql";
 import { reportIpcError, useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useTabStore, type QueryTab } from "../../stores/useTabStore";
@@ -59,6 +60,16 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   const [splitRatio, setSplitRatio] = useState(tab.resultsPaneRatio);
   const splitRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
+  const executionSerialRef = useRef(0);
+  const runningRef = useRef(tab.running);
+  runningRef.current = tab.running;
+
+  useEffect(() => {
+    return () => {
+      executionSerialRef.current += 1;
+      runningRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setSplitRatio(tab.resultsPaneRatio);
@@ -116,14 +127,28 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
 
   const execute = useCallback(
     async (overrideSql?: string): Promise<void> => {
+      if (runningRef.current) {
+        useAppStore.getState().pushToast({ kind: "info", title: "当前查询仍在运行", message: "请等待完成或先停止查询。" });
+        return;
+      }
       const editorValue = editorRef.current?.getValue();
       const sql = overrideSql ?? (editorValue !== undefined && editorValue.length > 0 ? editorValue : tab.sqlText);
       if (!sql.trim()) {
         useAppStore.getState().pushToast({ kind: "info", title: "请输入要执行的 SQL" });
         return;
       }
+      if (connection?.readOnly && !isReadOnlySql(sql)) {
+        useAppStore.getState().pushToast({
+          kind: "warning",
+          title: "只读连接",
+          message: "只读配置不允许执行写操作；仍可执行 SELECT/SHOW/DESCRIBE/EXPLAIN。",
+        });
+        return;
+      }
+      const serial = ++executionSerialRef.current;
       const queryId = nextQueryId();
       const startedAt = performance.now();
+      runningRef.current = true;
       updateTab<QueryTab>(tab.id, {
         running: true,
         queryId,
@@ -134,7 +159,6 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
       setActiveResultIndex(0);
       setActivePane("results");
       try {
-        // Run the selected snippet; when execution-all was explicitly requested, use the full editor.
         const response = await ipc.executeMultiQuery({
           connectionId: tab.connectionId,
           queryId,
@@ -143,6 +167,8 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
           maxRows: null,
           timeoutMs: 30000,
         });
+        if (serial !== executionSerialRef.current) return;
+        runningRef.current = false;
         updateTab<QueryTab>(tab.id, {
           running: false,
           queryId: null,
@@ -168,6 +194,8 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
         });
         if (historyOpen) void loadDrawers();
       } catch (error: unknown) {
+        if (serial !== executionSerialRef.current) return;
+        runningRef.current = false;
         const appError = {
           code: typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code) : "INTERNAL",
           message: error instanceof Error ? error.message : String(error),
@@ -195,9 +223,13 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
         });
         setActivePane("messages");
         reportIpcError(error, "查询执行失败", { sql, durationMs });
+      } finally {
+        if (serial === executionSerialRef.current) {
+          runningRef.current = false;
+        }
       }
     },
-    [historyOpen, loadDrawers, nextQueryId, tab.connectionId, tab.database, tab.id, tab.sqlText, updateTab],
+    [connection?.readOnly, historyOpen, loadDrawers, nextQueryId, tab.connectionId, tab.database, tab.id, tab.sqlText, updateTab],
   );
 
   const handleRunSelection = useCallback(
@@ -321,8 +353,9 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   }, [active, execute, runAll]);
 
   const activeResult: QueryResultSet | undefined = activePane === "results" ? tab.results[activeResultIndex] : undefined;
-  const resultSql = activeResult?.statement ?? tab.messageSummary?.sql ?? tab.sqlText;
-  const canExport = Boolean(activeResult && activeResult.columns.length > 0);
+  const exportResult = exportIndex !== null ? tab.results[exportIndex] ?? null : activeResult ?? null;
+  const exportSql = exportResult?.statement ?? tab.messageSummary?.sql ?? tab.sqlText;
+  const canExport = Boolean(exportResult && exportResult.columns.length > 0);
 
   const selectDatabase = (database: string): void => {
     updateTab<QueryTab>(tab.id, { database });
@@ -382,6 +415,8 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
               onRunAll={runAll}
               connectionId={tab.connectionId}
               database={tab.database}
+              readOnly={Boolean(connection?.readOnly)}
+              active={active}
             />
           </div>
           <div
@@ -630,7 +665,8 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
         open={exportIndex !== null}
         connectionId={tab.connectionId}
         schema={tab.database}
-        sql={resultSql}
+        sql={exportSql}
+        resultSet={exportResult}
         defaultFilename={`query-result-${(exportIndex ?? 0) + 1}`}
         onClose={() => setExportIndex(null)}
       />

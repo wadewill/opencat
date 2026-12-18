@@ -87,11 +87,9 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
             },
             ScanState::SingleQuote => {
                 current.push(character);
-                if character == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        current.push(escaped);
-                    }
-                } else if character == '\'' {
+                // Sessions are pinned to NO_BACKSLASH_ESCAPES, so backslashes
+                // are ordinary characters and only doubled quotes escape.
+                if character == '\'' {
                     if chars.peek() == Some(&'\'') {
                         current.push(chars.next().unwrap_or('\''));
                     } else {
@@ -101,11 +99,7 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
             }
             ScanState::DoubleQuote => {
                 current.push(character);
-                if character == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        current.push(escaped);
-                    }
-                } else if character == '"' {
+                if character == '"' {
                     if chars.peek() == Some(&'"') {
                         current.push(chars.next().unwrap_or('"'));
                     } else {
@@ -191,35 +185,84 @@ fn strip_leading_comments(statement: &str) -> &str {
 
 /// Reports whether a statement is safe to execute for a read-only profile.
 pub fn is_read_only_statement(statement: &str) -> bool {
-    let trimmed = strip_leading_comments(statement).trim_start();
+    let statements = split_sql_statements(statement);
+    if statements.is_empty() {
+        return true;
+    }
+    if statements.len() > 1 {
+        return false;
+    }
+    let trimmed = strip_leading_comments(statement).trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.starts_with('(') {
-        return is_read_only_statement(trimmed.trim_start_matches('('));
+    if trimmed.ends_with(';') {
+        return false;
     }
-    let keyword: String = trimmed
+    let upper = strip_sql_literals_and_comments(trimmed).to_ascii_uppercase();
+    if upper.contains("INTO OUTFILE")
+        || upper.contains("INTO DUMPFILE")
+        || upper.contains("FOR UPDATE")
+        || upper.contains("LOCK IN SHARE MODE")
+    {
+        return false;
+    }
+    let mut keyword_source = trimmed;
+    while let Some(rest) = keyword_source.strip_prefix('(') {
+        keyword_source = rest.trim_start();
+    }
+    let keyword: String = keyword_source
         .chars()
         .take_while(|character| character.is_ascii_alphabetic() || *character == '_')
         .collect::<String>()
         .to_ascii_uppercase();
     let allowed = matches!(
         keyword.as_str(),
-        "SELECT"
-            | "SHOW"
-            | "DESCRIBE"
-            | "DESC"
-            | "EXPLAIN"
-            | "SET"
-            | "USE"
-            | "START"
-            | "BEGIN"
-            | "COMMIT"
-            | "ROLLBACK"
-            | "SAVEPOINT"
-            | "RELEASE"
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN"
     );
     if allowed {
+        if matches!(keyword.as_str(), "SHOW" | "DESCRIBE" | "DESC") {
+            return true;
+        }
+        // Even a SELECT/EXPLAIN prefix can smuggle a write-bearing statement
+        // through comments, subqueries, EXPLAIN ANALYZE, or INTO clauses.
+        let write_keywords = [
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "REPLACE",
+            "CREATE",
+            "DROP",
+            "ALTER",
+            "TRUNCATE",
+            "GRANT",
+            "REVOKE",
+            "CALL",
+            "LOAD",
+            "LOCK",
+            "UNLOCK",
+            "KILL",
+            "FLUSH",
+            "RESET",
+            "RENAME",
+            "REPAIR",
+            "OPTIMIZE",
+            "ANALYZE",
+            "PREPARE",
+            "EXECUTE",
+            "DEALLOCATE",
+            "INTO",
+        ];
+        let tokens = upper
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>();
+        if write_keywords
+            .iter()
+            .any(|keyword| tokens.contains(keyword))
+        {
+            return false;
+        }
         return true;
     }
     if keyword == "WITH" {
@@ -228,23 +271,232 @@ pub fn is_read_only_statement(statement: &str) -> bool {
     false
 }
 
+fn strip_sql_literals_and_comments(sql: &str) -> String {
+    let mut output = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\'' | '"' => {
+                let quote = character;
+                while let Some(inner) = chars.next() {
+                    if inner == quote {
+                        if chars.peek() == Some(&quote) {
+                            let _ = chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                output.push(' ');
+            }
+            '`' => {
+                while let Some(inner) = chars.next() {
+                    if inner == '`' {
+                        if chars.peek() == Some(&'`') {
+                            let _ = chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                output.push(' ');
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                let _ = chars.next();
+                for inner in chars.by_ref() {
+                    if inner == '\n' {
+                        break;
+                    }
+                }
+                output.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let _ = chars.next();
+                let mut previous = '\0';
+                for inner in chars.by_ref() {
+                    if previous == '*' && inner == '/' {
+                        break;
+                    }
+                    previous = inner;
+                }
+                output.push(' ');
+            }
+            '#' => {
+                for inner in chars.by_ref() {
+                    if inner == '\n' {
+                        break;
+                    }
+                }
+                output.push(' ');
+            }
+            other => output.push(other),
+        }
+    }
+    output
+}
+
 fn with_statement_is_read_only(statement: &str) -> bool {
-    let upper = statement.to_ascii_uppercase();
-    if upper.contains("INSERT ")
-        || upper.contains("UPDATE ")
-        || upper.contains("DELETE ")
-        || upper.contains("REPLACE ")
-        || upper.contains("CREATE ")
-        || upper.contains("DROP ")
-        || upper.contains("ALTER ")
-        || upper.contains("TRUNCATE ")
-        || upper.contains("GRANT ")
-        || upper.contains("REVOKE ")
-        || upper.contains("CALL ")
+    let upper = strip_sql_literals_and_comments(statement).to_ascii_uppercase();
+    if upper.contains("INTO OUTFILE")
+        || upper.contains("INTO DUMPFILE")
+        || upper.contains("FOR UPDATE")
+        || upper.contains("LOCK IN SHARE MODE")
+    {
+        return false;
+    }
+    let has_write_keyword = |keyword: &str| {
+        upper
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .any(|token| token == keyword)
+    };
+    let write_keywords = [
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "CREATE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "GRANT",
+        "REVOKE",
+        "CALL",
+        "LOAD",
+        "HANDLER",
+        "LOCK",
+        "UNLOCK",
+        "KILL",
+        "FLUSH",
+        "RESET",
+        "RENAME",
+        "REPAIR",
+        "OPTIMIZE",
+        "ANALYZE",
+        "PREPARE",
+        "EXECUTE",
+        "DEALLOCATE",
+        "INTO",
+    ];
+    if write_keywords
+        .iter()
+        .any(|keyword| has_write_keyword(keyword))
     {
         return false;
     }
     upper.contains("SELECT") || upper.contains("SHOW")
+}
+
+/// Validates a user-supplied table-data WHERE predicate. The predicate must be
+/// a single read-only boolean expression: no stacked statements, trailing
+/// semicolons, SQL comments, file-writing clauses, locking reads, or writes.
+pub fn validate_where_predicate(clause: &str) -> AppResult<()> {
+    let trimmed = clause.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.ends_with(';') {
+        return Err(AppError::invalid_input(
+            "WHERE predicate must not contain a trailing semicolon",
+        ));
+    }
+    let statements = split_sql_statements(trimmed);
+    if statements.len() != 1 {
+        return Err(AppError::invalid_input(
+            "WHERE predicate must be a single expression without stacked statements",
+        ));
+    }
+    // Comments in predicates make parsing ambiguous and are never needed by
+    // the table filter UI.
+    let mut chars = trimmed.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    let mut previous = '\0';
+    while let Some(character) = chars.next() {
+        if let Some(quote) = in_quote {
+            if character == quote {
+                if chars.peek() == Some(&quote) {
+                    let _ = chars.next();
+                } else {
+                    in_quote = None;
+                }
+            }
+            previous = character;
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => in_quote = Some(character),
+            '#' => {
+                return Err(AppError::invalid_input(
+                    "WHERE predicate cannot contain SQL comments",
+                ))
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                return Err(AppError::invalid_input(
+                    "WHERE predicate cannot contain SQL comments",
+                ))
+            }
+            '-' if chars.peek() == Some(&'-') && (previous.is_whitespace() || previous == '\0') => {
+                return Err(AppError::invalid_input(
+                    "WHERE predicate cannot contain SQL comments",
+                ))
+            }
+            _ => {}
+        }
+        previous = character;
+    }
+    if in_quote.is_some() {
+        return Err(AppError::invalid_input(
+            "WHERE predicate contains an unterminated quote",
+        ));
+    }
+    let upper = strip_sql_literals_and_comments(trimmed).to_ascii_uppercase();
+    let dangerous = [
+        "INTO OUTFILE",
+        "INTO DUMPFILE",
+        "FOR UPDATE",
+        "LOCK IN SHARE MODE",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "CREATE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "GRANT",
+        "REVOKE",
+        "CALL",
+        "LOCK",
+        "UNLOCK",
+        "KILL",
+        "LOAD",
+        "LOAD_FILE",
+        "SLEEP",
+        "BENCHMARK",
+        "PREPARE",
+        "EXECUTE",
+        "SET",
+    ];
+    let tokens = upper
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    for keyword in dangerous {
+        if keyword.contains(' ') {
+            if upper.contains(keyword) {
+                return Err(AppError::invalid_input(format!(
+                    "WHERE predicate contains dangerous SQL fragment '{keyword}'"
+                )));
+            }
+        } else if tokens.contains(&keyword) {
+            return Err(AppError::invalid_input(format!(
+                "WHERE predicate contains forbidden keyword '{keyword}'"
+            )));
+        }
+    }
+    if upper.trim().is_empty() {
+        return Err(AppError::invalid_input("WHERE predicate cannot be empty"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -416,11 +668,10 @@ pub async fn execute_multi_query_on(
             .iter()
             .any(|statement| !is_read_only_statement(statement));
     if read_only_blocked {
-        let error = AppError::query_failed(
-            "Connection is configured as read-only; write statements are blocked",
-            None,
-            None,
-        );
+        let error = AppError::read_only(format!(
+            "Connection '{}' is configured as read-only; write statements are blocked",
+            config.name
+        ));
         record_query_history(
             manager,
             &request,
@@ -562,15 +813,27 @@ mod tests {
     }
 
     #[test]
-    fn splits_comments_and_escaped_quotes_without_splitting_inside() {
-        let sql = "-- comment; still comment\nSELECT 'it\\'s; ok', 'two''s; ok'; # hash; comment\n/* block; comment */ SELECT '中文测试🚀';";
+    fn splits_comments_and_doubled_quotes_without_splitting_inside() {
+        let sql = "-- comment; still comment\nSELECT 'a\\b; ok', 'two''s; ok'; # hash; comment\n/* block; comment */ SELECT '中文测试🚀';";
         let statements = split_sql_statements(sql);
         assert_eq!(statements.len(), 2);
-        assert!(statements[0].contains("it\\'s; ok"));
+        assert!(statements[0].contains("'a\\b; ok'"));
         assert!(statements[0].contains("two''s; ok"));
         assert!(statements[0].contains("-- comment; still comment"));
         assert!(statements[1].contains("中文测试🚀"));
         assert!(statements[1].contains("/* block; comment */"));
+    }
+
+    #[test]
+    fn pinned_no_backslash_escapes_treats_backslash_before_quote_as_literal() {
+        // Under NO_BACKSLASH_ESCAPES, the quote after the backslash terminates
+        // the string, so the semicolon that follows is a statement boundary.
+        let statements = split_sql_statements("SELECT 'a\\'; SELECT 2;");
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0], "SELECT 'a\\'");
+        assert_eq!(statements[1], "SELECT 2");
+        assert!(validate_where_predicate("note = 'a\\b'").is_ok());
+        assert!(validate_where_predicate("note = 'it\\'s'").is_err());
     }
 
     #[test]
@@ -604,5 +867,109 @@ mod tests {
         assert!(!is_read_only_statement(
             "WITH recent AS (SELECT 1) UPDATE users SET a = 1"
         ));
+        assert!(!is_read_only_statement(
+            "WITH recent AS (SELECT id FROM users) SELECT * FROM recent INTO OUTFILE '/tmp/x'"
+        ));
+        assert!(!is_read_only_statement(
+            "WITH recent AS (SELECT id FROM users) SELECT * FROM recent FOR UPDATE"
+        ));
+    }
+
+    #[test]
+    fn rejects_stacked_comments_file_writes_and_locking_reads() {
+        for unsafe_sql in [
+            "SELECT 1; DELETE FROM users",
+            "SELECT 1;",
+            "SELECT * FROM users INTO OUTFILE '/tmp/x'",
+            "SELECT * FROM users INTO DUMPFILE '/tmp/x'",
+            "SELECT * FROM users FOR UPDATE",
+            "SELECT * FROM users LOCK IN SHARE MODE",
+            "SELECT 1 /* comment */ DELETE FROM users",
+            "WITH x AS (SELECT 1) DELETE FROM users",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "DROP TABLE t",
+            "ALTER TABLE t ADD COLUMN x INT",
+            "CREATE TABLE t (id INT)",
+            "TRUNCATE TABLE t",
+            "CALL proc()",
+            "SET GLOBAL read_only = 0",
+            "LOAD DATA INFILE '/tmp/x' INTO TABLE t",
+            "GRANT ALL ON *.* TO u",
+            "EXPLAIN ANALYZE DELETE FROM t",
+        ] {
+            assert!(
+                !is_read_only_statement(unsafe_sql),
+                "expected statement to be rejected: {unsafe_sql}"
+            );
+        }
+        for safe_sql in [
+            "SELECT 1",
+            "  SELECT 'DELETE FROM users' AS harmless",
+            "SELECT id FROM users -- trailing note",
+            "SHOW CREATE TABLE users",
+            "DESCRIBE users",
+            "EXPLAIN SELECT * FROM users",
+            "(SELECT 1)",
+            "WITH recent AS (SELECT id FROM t) SELECT * FROM recent",
+        ] {
+            assert!(
+                is_read_only_statement(safe_sql),
+                "expected statement to be read-only: {safe_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_where_predicates_for_table_filters() {
+        for valid in [
+            "",
+            "   ",
+            "status = 'active' AND id <= 1000",
+            "`name` LIKE '陈%' AND created_at >= '2026-01-01'",
+            "id IN (1, 2, 3) OR deleted_at IS NULL",
+            "price BETWEEN 1.5 AND 9.5 AND note <> 'x;y'",
+            "JSON_CONTAINS(payload, '{\"k\":1}')",
+            "id = 1 -- not seen because quotes handled below",
+        ] {
+            if valid.contains("--") {
+                assert!(
+                    validate_where_predicate(valid).is_err(),
+                    "comments must be rejected: {valid}"
+                );
+            } else {
+                assert!(
+                    validate_where_predicate(valid).is_ok(),
+                    "expected valid predicate: {valid}"
+                );
+            }
+        }
+        for invalid in [
+            "1=1; DELETE FROM users",
+            "1=1;",
+            "id = 1 # comment",
+            "id = 1 /* comment */",
+            "id = 1 -- comment",
+            "id = 1 INTO OUTFILE '/tmp/x'",
+            "id = 1 INTO DUMPFILE '/tmp/x'",
+            "id = 1 FOR UPDATE",
+            "id = 1 AND SLEEP(10) = 0) LOCK IN SHARE MODE",
+            "id = 1 OR DELETE FROM t",
+            "id = 1 AND UPDATE t SET a=1",
+            "id = 1 AND DROP TABLE t",
+            "id = 1 AND INSERT INTO t VALUES (1)",
+            "id = 1 AND TRUNCATE t",
+            "id = 1 AND CALL p()",
+            "id = 1 AND SET @a = 1",
+            "id = 1 AND LOAD_FILE('/etc/passwd')",
+            "id = 1 AND SLEEP(10) = 0 OR --",
+            "'unterminated",
+        ] {
+            assert!(
+                validate_where_predicate(invalid).is_err(),
+                "expected predicate to be rejected: {invalid}"
+            );
+        }
     }
 }

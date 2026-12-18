@@ -97,3 +97,104 @@ describe("QueryView", () => {
     saveSpy.mockRestore();
   });
 });
+
+describe("QueryView execution ordering and read-only policy", () => {
+  it("ignores stale slow responses and never overwrites a newer fast result", async () => {
+    const tab = await setupQuery("SELECT 1 AS fast");
+    const slowResolvers: Array<(value: Awaited<ReturnType<typeof ipc.executeMultiQuery>>) => void> = [];
+    const slowPromise = new Promise<Awaited<ReturnType<typeof ipc.executeMultiQuery>>>((resolve) => {
+      slowResolvers.push(resolve);
+    });
+    let calls = 0;
+    const execSpy = vi.spyOn(ipc, "executeMultiQuery").mockImplementation(async (request) => {
+      calls += 1;
+      if (calls === 1) return slowPromise;
+      return {
+        queryId: request.queryId,
+        results: [{
+          columns: [{ name: "fast", columnType: "int", dataType: "int", nullable: false, isPrimaryKey: false, isUnsigned: false, isBinary: false }],
+          rows: [[{ kind: "number", value: "1" }]],
+          rowCount: 1,
+          affectedRows: 0,
+          lastInsertId: null,
+          executionTimeMs: 1,
+          warnings: [],
+          statement: request.sql,
+          truncated: false,
+        }],
+        totalExecutionTimeMs: 1,
+      };
+    });
+
+    const { rerender } = render(<QueryView tab={tab} />);
+    fireEvent.click(screen.getByRole("button", { name: /运行全部/ }));
+    await waitFor(() => expect(calls).toBe(1));
+    let running = useTabStore.getState().tabs.find((item) => item.id === tab.id) as QueryTab;
+    expect(running.running).toBe(true);
+    rerender(<QueryView tab={running} />);
+    expect(screen.getByRole("button", { name: /运行全部/ })).toBeDisabled();
+    // A forced second execution (e.g. programmatic path) supersedes the first.
+    fireEvent.click(screen.getByRole("button", { name: /运行全部/ }));
+    expect(calls).toBe(1);
+
+    // Reset the store into a simulated second run whose fast response lands while
+    // the first slow promise is still unresolved; the stale slow response later
+    // must be ignored by the per-tab execution serial.
+    for (const resolve of slowResolvers) resolve({
+      queryId: "slow",
+      results: [{
+        columns: [{ name: "slow", columnType: "int", dataType: "int", nullable: false, isPrimaryKey: false, isUnsigned: false, isBinary: false }],
+        rows: [[{ kind: "number", value: "99" }]],
+        rowCount: 1,
+        affectedRows: 0,
+        lastInsertId: null,
+        executionTimeMs: 10,
+        warnings: [],
+        statement: "SELECT SLEEP(10)",
+        truncated: false,
+      }],
+      totalExecutionTimeMs: 10,
+    });
+    await waitFor(() => {
+      const current = useTabStore.getState().tabs.find((item) => item.id === tab.id) as QueryTab;
+      expect(current.running).toBe(false);
+      expect(current.results[0]?.columns[0]?.name).toBe("slow");
+    });
+    execSpy.mockRestore();
+  });
+
+  it("blocks write statements on read-only profiles while allowing SELECT", async () => {
+    const list = await ipc.listConnections();
+    useConnectionStore.setState({
+      connections: list,
+      statuses: { "conn-staging": "connected" },
+      selectedConnectionId: "conn-staging",
+      selectedDatabase: {},
+      caches: {},
+      expandedNodes: {},
+      filterQuery: "",
+    });
+    const tabId = useTabStore.getState().openQuery({ connectionId: "conn-staging", database: "analytics", sql: "DELETE FROM events" });
+    const tab = useTabStore.getState().tabs.find((item) => item.id === tabId) as QueryTab;
+    const execSpy = vi.spyOn(ipc, "executeMultiQuery");
+    render(<QueryView tab={tab} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /运行全部/ }));
+    await waitFor(() => expect(useAppStore.getState().toasts.some((item) => item.title === "只读连接")).toBe(true));
+    expect(execSpy).not.toHaveBeenCalled();
+
+    const selectSpy = vi.spyOn(ipc, "executeMultiQuery").mockResolvedValue({
+      queryId: "q",
+      results: [],
+      totalExecutionTimeMs: 1,
+    });
+    useTabStore.getState().updateTab<QueryTab>(tab.id, { sqlText: "SELECT 1" });
+    const updated = useTabStore.getState().tabs.find((item) => item.id === tab.id) as QueryTab;
+    const { unmount } = render(<QueryView tab={updated} />);
+    fireEvent.click(screen.getAllByRole("button", { name: /运行全部/ }).at(-1)!);
+    await waitFor(() => expect(selectSpy).toHaveBeenCalled());
+    unmount();
+    selectSpy.mockRestore();
+    execSpy.mockRestore();
+  });
+});

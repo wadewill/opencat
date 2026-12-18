@@ -1,12 +1,7 @@
-import {
-  createColumnHelper,
-  getCoreRowModel,
-  useReactTable,
-  type ColumnDef,
-} from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, Edit3, Eye, X } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -16,7 +11,21 @@ import {
   type MouseEvent,
 } from "react";
 
-import { cn, defaultColumnWidths, hexDump, safeJsonPretty } from "../lib/utils";
+import {
+  binaryTypeLabel,
+  cn,
+  columnKey,
+  defaultColumnWidths,
+  hexDump,
+  isJsonColumn,
+  isNumericColumn,
+  isValidJsonInput,
+  normalizeHexInput,
+  numericInputValid,
+  parseJsonCell,
+  unicodeDisplayWidth,
+  validateHexInput,
+} from "../lib/utils";
 import type { CellValue, QueryColumn } from "../types/ipc";
 import { CellContent } from "./ui/CellContent";
 import { Button } from "./ui/Button";
@@ -55,33 +64,9 @@ interface DataGridProps {
   testId?: string;
 }
 
-const columnHelper = createColumnHelper<CellValue[]>();
-
 function isLongValue(value: CellValue): boolean {
   if (value.kind === "bytes" || value.kind === "json") return true;
   return value.kind === "text" && (value.value.length > 80 || value.value.includes("\n"));
-}
-
-function parseInputToCell(column: QueryColumn, raw: string, wasNull: boolean): CellValue {
-  if (raw === "NULL" || (wasNull && raw === "")) return { kind: "null" };
-  if (column.isBinary) {
-    const hex = raw.replace(/\s+/g, "").replace(/^0x/i, "");
-    return {
-      kind: "bytes",
-      hex,
-      byteLen: Math.floor(hex.length / 2),
-      preview: hex.toUpperCase().slice(0, 24).replace(/(..)/g, "$1 ").trim(),
-    };
-  }
-  const type = `${column.columnType} ${column.dataType}`.toLowerCase();
-  if (type.includes("json")) return { kind: "json", value: raw };
-  if (type.includes("bool") || type.includes("tinyint(1)")) {
-    return { kind: "bool", value: raw === "1" || raw.toLowerCase() === "true" };
-  }
-  if (type.includes("int") || type.includes("decimal") || type.includes("numeric") || type.includes("float") || type.includes("double")) {
-    return { kind: "number", value: raw };
-  }
-  return { kind: "text", value: raw };
 }
 
 function rawEditableText(value: CellValue): string {
@@ -94,6 +79,217 @@ function rawEditableText(value: CellValue): string {
     case "bytes": return value.hex;
   }
 }
+
+function validateCellInput(column: QueryColumn, raw: string): string | null {
+  if (column.isBinary) {
+    const check = validateHexInput(raw);
+    return check.valid ? null : check.message ?? "无效的十六进制输入";
+  }
+  if (isJsonColumn(column) && !isValidJsonInput(raw)) return "JSON 语法无效";
+  if (isNumericColumn(column) && !numericInputValid(raw, column.isUnsigned)) return "请输入有效的数字";
+  return null;
+}
+
+function parseInputToCell(column: QueryColumn, raw: string): CellValue {
+  if (column.isBinary) {
+    const hex = normalizeHexInput(raw);
+    return {
+      kind: "bytes",
+      hex,
+      byteLen: hex.length / 2,
+      preview: hex.slice(0, 24).replace(/(..)/g, "$1 ").trim(),
+    };
+  }
+  if (isJsonColumn(column)) return { kind: "json", value: raw };
+  const type = `${column.columnType} ${column.dataType}`.toLowerCase();
+  if (type.includes("tinyint(1)") || type.includes("bool") || type.includes("boolean")) {
+    return { kind: "bool", value: raw.trim() === "1" || raw.trim().toLowerCase() === "true" };
+  }
+  if (isNumericColumn(column)) return { kind: "number", value: raw.trim() };
+  return { kind: "text", value: raw };
+}
+
+function estimateWidths(columns: QueryColumn[], rows: CellValue[][]): Record<string, number> {
+  const widths = defaultColumnWidths(columns);
+  const sampleCount = Math.min(rows.length, 60);
+  for (let columnIndex = 0; columnIndex < columns.length; columnIndex += 1) {
+    const column = columns[columnIndex];
+    if (!column) continue;
+    const key = columnKey(column, columnIndex);
+    let best = widths[key] ?? 140;
+    for (let rowIndex = 0; rowIndex < sampleCount; rowIndex += 1) {
+      const cell = rows[rowIndex]?.[columnIndex];
+      if (!cell || cell.kind === "null") continue;
+      const text =
+        cell.kind === "text" || cell.kind === "number" || cell.kind === "json"
+          ? cell.value
+          : cell.kind === "bool"
+            ? cell.value
+              ? "TRUE"
+              : "FALSE"
+            : cell.preview;
+      const candidate = Math.min(420, Math.max(80, unicodeDisplayWidth(text.slice(0, 120)) * 7.2 + 34));
+      if (candidate > best) best = candidate;
+    }
+    widths[key] = best;
+  }
+  return widths;
+}
+
+const GridCell = memo(function GridCell({
+  value,
+  column,
+  width,
+  isEdited,
+  isEditing,
+  editDraft,
+  editError,
+  editable,
+  rowIndex,
+  columnIndex,
+  testId,
+  onStartEdit,
+  onDraftChange,
+  onCommit,
+  onCancel,
+  onSetNull,
+  onSetEmpty,
+  onInspect,
+}: {
+  value: CellValue;
+  column: QueryColumn;
+  width: number;
+  isEdited: boolean;
+  isEditing: boolean;
+  editDraft: string;
+  editError: string | null;
+  editable: boolean;
+  rowIndex: number;
+  columnIndex: number;
+  testId: string;
+  onStartEdit: (rowIndex: number, columnIndex: number) => void;
+  onDraftChange: (value: string) => void;
+  onCommit: () => void;
+  onCancel: () => void;
+  onSetNull: () => void;
+  onSetEmpty: () => void;
+  onInspect: (rowIndex: number, columnIndex: number) => void;
+}) {
+  const numeric = isNumericColumn(column);
+  return (
+    <div
+      data-testid={testId}
+      data-column={column.name}
+      data-column-index={columnIndex}
+      data-column-key={`${columnIndex}:${column.name}`}
+      className={cn(
+        "group/cell relative flex min-w-0 items-center overflow-hidden whitespace-nowrap border-r border-line/60 px-2.5",
+        isEdited && !isEditing && "bg-amber-400/15 ring-1 ring-inset ring-amber-500/30",
+        numeric ? "justify-end" : "justify-start",
+      )}
+      style={{
+        width: `${width}px`,
+        minWidth: `${width}px`,
+        maxWidth: `${width}px`,
+        flex: "0 0 auto",
+        boxSizing: "border-box",
+        height: `${ROW_HEIGHT}px`,
+      }}
+      onDoubleClick={(event) => {
+        event.stopPropagation();
+        if (isLongValue(value)) onInspect(rowIndex, columnIndex);
+        else if (editable) onStartEdit(rowIndex, columnIndex);
+        else onInspect(rowIndex, columnIndex);
+      }}
+    >
+      {isEditing ? (
+        <div className="flex w-full flex-col gap-0.5">
+          <div className="flex w-full items-center gap-1">
+            <input
+              autoFocus
+              aria-label={`编辑 ${column.name}`}
+              aria-invalid={Boolean(editError)}
+              value={editDraft}
+              onChange={(event) => onDraftChange(event.target.value)}
+              onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  onCommit();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  onCancel();
+                }
+              }}
+              className={cn(
+                "h-6 min-w-0 flex-1 rounded border bg-app px-1.5 font-mono text-[11px] text-ink outline-none ring-2",
+                editError ? "border-danger ring-danger/20" : "border-accent ring-accent/20",
+              )}
+            />
+            <button
+              type="button"
+              aria-label="设为 NULL"
+              title="设为 SQL NULL"
+              onClick={onSetNull}
+              className="shrink-0 rounded bg-raised px-1 py-0.5 font-mono text-[8px] font-semibold text-muted hover:text-ink"
+            >
+              NULL
+            </button>
+            <button
+              type="button"
+              aria-label="设为空字符串"
+              title="设为空字符串"
+              onClick={onSetEmpty}
+              className="shrink-0 rounded bg-raised px-1 py-0.5 font-mono text-[8px] text-muted hover:text-ink"
+            >
+              &quot;&quot;
+            </button>
+            <button type="button" aria-label="提交编辑" onClick={onCommit} className="rounded p-0.5 text-success hover:bg-success/10">
+              <Check size={13} />
+            </button>
+            <button type="button" aria-label="取消编辑" onClick={onCancel} className="rounded p-0.5 text-muted hover:bg-raised">
+              <X size={13} />
+            </button>
+          </div>
+          {editError ? <span className="truncate text-[9px] text-danger">{editError}</span> : null}
+        </div>
+      ) : (
+        <>
+          <div className={cn("min-w-0 flex-1", value.kind === "number" ? "text-right" : "")}>
+            <CellContent value={value} columnType={column.columnType} isBinary={column.isBinary} />
+          </div>
+          <div className="absolute right-1 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded bg-surface/95 pl-1 shadow-sm group-hover/cell:flex">
+            {editable ? (
+              <button
+                type="button"
+                aria-label={`编辑单元格 ${rowIndex + 1}-${column.name}`}
+                title="编辑单元格"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onStartEdit(rowIndex, columnIndex);
+                }}
+                className="rounded p-1 text-muted hover:bg-raised hover:text-ink"
+              >
+                <Edit3 size={11} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              aria-label={`检查单元格 ${rowIndex + 1}-${column.name}`}
+              title="查看单元格详情"
+              onClick={(event) => {
+                event.stopPropagation();
+                onInspect(rowIndex, columnIndex);
+              }}
+              className="rounded p-1 text-muted hover:bg-raised hover:text-ink"
+            >
+              <Eye size={11} />
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+});
 
 export function DataGrid({
   columns,
@@ -115,34 +311,41 @@ export function DataGrid({
 }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const signature = useMemo(() => columns.map((column) => `${column.name}:${column.columnType}`).join("|"), [columns]);
-  const [columnWidths, setColumnWidths] = useState<Record<string, number>>(() => defaultColumnWidths(columns));
+  const columnsWithKeys = useMemo(
+    () => columns.map((column, index) => ({ column, key: columnKey(column, index), index })),
+    [columns],
+  );
+  const duplicateColumnNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const column of columns) counts.set(column.name, (counts.get(column.name) ?? 0) + 1);
+    return new Set(Array.from(counts.entries()).filter(([, count]) => count > 1).map(([name]) => name));
+  }, [columns]);
+  const defaults = useMemo(() => estimateWidths(columns, rows), [columns, rows]);
+  const [columnWidths, setColumnWidths] = useState<Record<string, number>>(defaults);
 
   useEffect(() => {
     setColumnWidths((previous) => {
-      const defaults = defaultColumnWidths(columns);
       const next: Record<string, number> = {};
-      for (const column of columns) next[column.name] = previous[column.name] ?? defaults[column.name] ?? 140;
+      for (const { key } of columnsWithKeys) next[key] = previous[key] ?? defaults[key] ?? 140;
       return next;
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signature]);
+  }, [columnsWithKeys, defaults]);
 
   const [editTarget, setEditTarget] = useState<CellEditTarget | null>(null);
   const [editDraft, setEditDraft] = useState("");
-  const [editWasNull, setEditWasNull] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
   const [inspectorTarget, setInspectorTarget] = useState<CellEditTarget | null>(null);
   const [inspectorDraft, setInspectorDraft] = useState("");
-  const [inspectorWasNull, setInspectorWasNull] = useState(false);
+  const [inspectorError, setInspectorError] = useState<string | null>(null);
 
-  const resizingRef = useRef<{ column: string; startX: number; startWidth: number } | null>(null);
+  const resizingRef = useRef<{ key: string; startX: number; startWidth: number } | null>(null);
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent): void => {
       const state = resizingRef.current;
       if (!state) return;
       const nextWidth = Math.max(80, Math.min(420, state.startWidth + event.clientX - state.startX));
-      setColumnWidths((previous) => ({ ...previous, [state.column]: nextWidth }));
+      setColumnWidths((previous) => ({ ...previous, [state.key]: nextWidth }));
     };
     const onPointerUp = (): void => {
       if (resizingRef.current) {
@@ -160,101 +363,104 @@ export function DataGrid({
   }, []);
 
   const startResize = useCallback(
-    (event: MouseEvent, columnName: string) => {
+    (event: MouseEvent, key: string) => {
       event.preventDefault();
       event.stopPropagation();
-      resizingRef.current = {
-        column: columnName,
-        startX: event.clientX,
-        startWidth: columnWidths[columnName] ?? 140,
-      };
+      resizingRef.current = { key, startX: event.clientX, startWidth: columnWidths[key] ?? 140 };
       document.body.style.cursor = "col-resize";
       document.body.style.userSelect = "none";
     },
     [columnWidths],
   );
 
-  const tableColumns = useMemo<ColumnDef<CellValue[], any>[]>(
-    () =>
-      columns.map((column, columnIndex) =>
-        columnHelper.accessor((row) => row[columnIndex], {
-          id: column.name,
-          header: column.name,
-          cell: (info) => info.getValue(),
-          meta: { columnType: column.columnType, columnIndex },
-        }) as unknown as ColumnDef<CellValue[], any>,
-      ),
-    [columns],
-  );
-
-  const table = useReactTable({
-    data: rows,
-    columns: tableColumns,
-    getCoreRowModel: getCoreRowModel(),
-    getRowId: (_row, index) => String(index),
-  });
-
-  const totalColumnWidth = columns.reduce((sum, column) => sum + (columnWidths[column.name] ?? 140), 0);
+  const totalColumnWidth = columnsWithKeys.reduce((sum, { key }) => sum + (columnWidths[key] ?? 140), 0);
   const totalWidth = totalColumnWidth + (showRowNumbers ? ROW_INDEX_WIDTH : 0);
 
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
-    overscan: 14,
+    overscan: 10,
     scrollMargin: HEADER_HEIGHT,
     getItemKey: (index) => String(index),
   });
 
   const virtualRows = virtualizer.getVirtualItems();
-  const totalHeight = Math.max(0, virtualizer.getTotalSize());
-  const bodyHeight = Math.max(0, totalHeight - HEADER_HEIGHT);
   const hasVisibleViewport = (scrollRef.current?.clientHeight ?? 0) > 0;
   const useStaticFallback = rows.length > 0 && virtualRows.length === 0 && !hasVisibleViewport;
+  const renderedRows = useMemo(() => {
+    if (useStaticFallback) {
+      return rows.slice(0, 40).map((_row, index) => ({ key: `static-${index}`, index, start: index * ROW_HEIGHT, isStatic: true }));
+    }
+    return virtualRows.map((virtualRow) => ({
+      key: virtualRow.key,
+      index: virtualRow.index,
+      start: Math.max(0, virtualRow.start - HEADER_HEIGHT),
+      isStatic: false,
+    }));
+  }, [rows, useStaticFallback, virtualRows]);
 
-  const openEditor = (rowIndex: number, columnIndex: number): void => {
-    if (!editable) return;
-    const value = rows[rowIndex]?.[columnIndex] ?? { kind: "null" };
-    setEditTarget({ rowIndex, columnIndex });
-    setEditDraft(rawEditableText(value));
-    setEditWasNull(value.kind === "null");
-  };
+  const openEditor = useCallback(
+    (rowIndex: number, columnIndex: number): void => {
+      if (!editable) return;
+      const value = rows[rowIndex]?.[columnIndex] ?? { kind: "null" };
+      setEditTarget({ rowIndex, columnIndex });
+      setEditDraft(rawEditableText(value));
+      setEditError(null);
+    },
+    [editable, rows],
+  );
 
-  const openInspector = (rowIndex: number, columnIndex: number): void => {
-    const value = rows[rowIndex]?.[columnIndex] ?? { kind: "null" };
-    setInspectorTarget({ rowIndex, columnIndex });
-    setInspectorWasNull(value.kind === "null");
-    setInspectorDraft(value.kind === "null" ? "" : rawEditableText(value));
-  };
+  const openInspector = useCallback(
+    (rowIndex: number, columnIndex: number): void => {
+      const value = rows[rowIndex]?.[columnIndex] ?? { kind: "null" };
+      setInspectorTarget({ rowIndex, columnIndex });
+      setInspectorDraft(value.kind === "null" ? "" : rawEditableText(value));
+      setInspectorError(null);
+    },
+    [rows],
+  );
 
-  const commitEdit = (): void => {
+  const handleInspect = useCallback(
+    (rowIndex: number, columnIndex: number): void => {
+      if (onInspect) onInspect(rowIndex, columnIndex);
+      else openInspector(rowIndex, columnIndex);
+    },
+    [onInspect, openInspector],
+  );
+
+  const commitEdit = useCallback((): void => {
     if (!editTarget || !onCellEdit) return;
     const column = columns[editTarget.columnIndex];
     if (!column) return;
-    const next = parseInputToCell(column, editDraft, editWasNull && editDraft === "");
-    onCellEdit(editTarget.rowIndex, editTarget.columnIndex, next);
-    setEditTarget(null);
-  };
-
-  const cancelEdit = (): void => {
-    setEditTarget(null);
-    setEditDraft("");
-  };
-
-  const handleCellDoubleClick = (rowIndex: number, columnIndex: number): void => {
-    const value = rows[rowIndex]?.[columnIndex];
-    if (!value) return;
-    if (isLongValue(value)) {
-      if (onInspect) onInspect(rowIndex, columnIndex);
-      else openInspector(rowIndex, columnIndex);
+    const error = validateCellInput(column, editDraft);
+    if (error) {
+      setEditError(error);
       return;
     }
-    if (editable) openEditor(rowIndex, columnIndex);
-    else openInspector(rowIndex, columnIndex);
-  };
+    onCellEdit(editTarget.rowIndex, editTarget.columnIndex, parseInputToCell(column, editDraft));
+    setEditTarget(null);
+    setEditError(null);
+  }, [columns, editDraft, editTarget, onCellEdit]);
+
+  const commitSpecial = useCallback(
+    (value: CellValue): void => {
+      if (!editTarget || !onCellEdit) return;
+      onCellEdit(editTarget.rowIndex, editTarget.columnIndex, value);
+      setEditTarget(null);
+      setEditError(null);
+    },
+    [editTarget, onCellEdit],
+  );
+
+  const cancelEdit = useCallback((): void => {
+    setEditTarget(null);
+    setEditError(null);
+  }, []);
 
   const modalCell = inspectorTarget ? rows[inspectorTarget.rowIndex]?.[inspectorTarget.columnIndex] ?? { kind: "null" } : null;
   const modalColumn = inspectorTarget ? columns[inspectorTarget.columnIndex] : null;
+  const modalBinaryLabel = modalCell?.kind === "bytes" ? binaryTypeLabel(modalColumn?.columnType, modalColumn?.isBinary) : "";
 
   const inspectorBody = useMemo(() => {
     if (!modalCell) return null;
@@ -262,7 +468,7 @@ export function DataGrid({
       return (
         <div className="space-y-3">
           <div className="flex flex-wrap gap-2 font-mono text-[11px] text-muted">
-            <span className="rounded bg-raised px-2 py-1">BLOB · {modalCell.byteLen} bytes</span>
+            <span className="rounded bg-raised px-2 py-1">{modalBinaryLabel} · {modalCell.byteLen} bytes</span>
             <span className="rounded bg-raised px-2 py-1">0x{modalCell.hex.slice(0, 32)}…</span>
           </div>
           <pre data-testid="hex-dump" className="max-h-80 overflow-auto rounded-lg border border-line bg-app p-3 font-mono text-[11px] leading-5 text-ink">
@@ -272,7 +478,7 @@ export function DataGrid({
       );
     }
     if (modalCell.kind === "json") {
-      const parsed = safeJsonPretty(modalCell.value);
+      const parsed = parseJsonCell(inspectorDraft);
       return (
         <div className="space-y-3">
           <div
@@ -286,10 +492,14 @@ export function DataGrid({
           <textarea
             aria-label="JSON 内容"
             value={inspectorDraft}
-            onChange={(event) => setInspectorDraft(event.target.value)}
+            onChange={(event) => {
+              setInspectorDraft(event.target.value);
+              setInspectorError(null);
+            }}
             spellCheck={false}
             className="h-72 w-full resize-none rounded-lg border border-line bg-app p-3 font-mono text-xs leading-5 text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
           />
+          {inspectorError ? <p className="text-[11px] text-danger">{inspectorError}</p> : null}
           {parsed.valid ? (
             <pre className="max-h-36 overflow-auto rounded-lg border border-line bg-raised/60 p-3 font-mono text-[11px] leading-5 text-muted">
               {parsed.formatted}
@@ -299,228 +509,32 @@ export function DataGrid({
       );
     }
     return (
-      <textarea
-        aria-label="单元格内容"
-        value={inspectorDraft}
-        onChange={(event) => setInspectorDraft(event.target.value)}
-        spellCheck={false}
-        className="h-60 w-full resize-none rounded-lg border border-line bg-app p-3 font-mono text-xs leading-5 text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
-      />
+      <>
+        <textarea
+          aria-label="单元格内容"
+          value={inspectorDraft}
+          onChange={(event) => {
+            setInspectorDraft(event.target.value);
+            setInspectorError(null);
+          }}
+          spellCheck={false}
+          className="h-60 w-full resize-none rounded-lg border border-line bg-app p-3 font-mono text-xs leading-5 text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent/20"
+        />
+        {inspectorError ? <p className="mt-2 text-[11px] text-danger">{inspectorError}</p> : null}
+      </>
     );
-  }, [inspectorDraft, modalCell]);
+  }, [inspectorDraft, inspectorError, modalBinaryLabel, modalCell]);
 
   const saveInspector = (): void => {
     if (!inspectorTarget || !modalColumn || !onCellEdit) return;
-    const columnIndex = inspectorTarget.columnIndex;
-    let value: CellValue;
-    if (inspectorWasNull && inspectorDraft === "") {
-      value = { kind: "null" };
-    } else if (modalColumn.isBinary) {
-      const hex = inspectorDraft.replace(/\s+/g, "").replace(/^0x/i, "");
-      value = { kind: "bytes", hex, byteLen: Math.floor(hex.length / 2), preview: hex.toUpperCase().slice(0, 24).replace(/(..)/g, "$1 ").trim() };
-    } else if (modalColumn.dataType.toLowerCase() === "json" || modalColumn.columnType.toLowerCase().includes("json")) {
-      value = { kind: "json", value: inspectorDraft };
-    } else {
-      const numeric = /^[+-]?\d+(\.\d+)?$/.test(inspectorDraft);
-      const type = modalColumn.columnType.toLowerCase();
-      if (numeric && (type.includes("int") || type.includes("decimal") || type.includes("numeric"))) {
-        value = { kind: "number", value: inspectorDraft };
-      } else {
-        value = { kind: "text", value: inspectorDraft };
-      }
+    const error = validateCellInput(modalColumn, inspectorDraft);
+    if (error) {
+      setInspectorError(error);
+      return;
     }
-    onCellEdit(inspectorTarget.rowIndex, columnIndex, value);
+    onCellEdit(inspectorTarget.rowIndex, inspectorTarget.columnIndex, parseInputToCell(modalColumn, inspectorDraft));
     setInspectorTarget(null);
-  };
-
-  const renderBody = (): React.ReactNode => {
-    if (rows.length === 0) {
-      return (
-        <div className="flex h-40 items-center justify-center px-6 text-center text-xs text-muted">
-          {emptyState ?? "暂无数据"}
-        </div>
-      );
-    }
-    const renderedRows = useStaticFallback
-      ? rows.slice(0, 100).map((_row, index) => ({
-          key: `static-${index}`,
-          index,
-          start: index * ROW_HEIGHT,
-          isStatic: true,
-        }))
-      : virtualRows.map((virtualRow) => ({
-          key: virtualRow.key,
-          index: virtualRow.index,
-          start: Math.max(0, virtualRow.start - HEADER_HEIGHT),
-          isStatic: false,
-        }));
-    return (
-      <div
-        style={{
-          height: `${useStaticFallback ? renderedRows.length * ROW_HEIGHT : bodyHeight}px`,
-          position: "relative",
-          width: `${totalWidth}px`,
-        }}
-      >
-        {renderedRows.map((virtualRow) => {
-          const row = table.getRowModel().rows[virtualRow.index];
-          if (!row) return null;
-          const meta = rowMeta?.[virtualRow.index];
-          const rowState = meta?.kind ?? "none";
-          return (
-            <div
-              key={virtualRow.key}
-              data-index={virtualRow.index}
-              data-testid={`grid-row-${virtualRow.index}`}
-              ref={virtualRow.isStatic ? undefined : virtualizer.measureElement}
-              onClick={() => onSelectRow?.(virtualRow.index)}
-              style={{
-                position: useStaticFallback ? "relative" : "absolute",
-                top: 0,
-                transform: useStaticFallback ? undefined : `translateY(${virtualRow.start}px)`,
-                width: `${totalWidth}px`,
-                height: `${ROW_HEIGHT}px`,
-              }}
-              className={cn(
-                "group flex items-stretch border-b border-line/70 text-[12px] transition-colors",
-                virtualRow.index % 2 === 1 ? "bg-raised/20" : "bg-surface",
-                selectedRowIndex === virtualRow.index && "bg-accent/[0.08]",
-                rowState === "inserted" && "bg-success/10 hover:bg-success/15",
-                rowState === "updated" && "bg-warning/10 hover:bg-warning/15",
-                rowState === "deleted" && "bg-danger/10 line-through opacity-70 hover:bg-danger/15",
-              )}
-            >
-              {showRowNumbers ? (
-                <div
-                  className="flex shrink-0 items-center justify-end border-r border-line/70 px-2 font-mono text-[10px] text-muted"
-                  style={{ width: `${ROW_INDEX_WIDTH}px`, minWidth: `${ROW_INDEX_WIDTH}px`, maxWidth: `${ROW_INDEX_WIDTH}px`, flex: "0 0 auto" }}
-                >
-                  {virtualRow.index + 1}
-                </div>
-              ) : null}
-              {row.getVisibleCells().map((cell, columnIndex) => {
-                const column = columns[columnIndex];
-                if (!column) return null;
-                const width = columnWidths[column.name] ?? 140;
-                const value = rows[virtualRow.index]?.[columnIndex] ?? { kind: "null" };
-                const isEdited = updatedCells?.has(`${virtualRow.index}:${columnIndex}`) ?? false;
-                const isEditing = editTarget?.rowIndex === virtualRow.index && editTarget.columnIndex === columnIndex;
-                return (
-                  <div
-                    key={cell.id}
-                    data-testid={`cell-${virtualRow.index}-${column.name}`}
-                    data-column={column.name}
-                    className={cn(
-                      "group/cell relative flex min-w-0 items-center overflow-hidden whitespace-nowrap border-r border-line/60 px-2.5",
-                      isEdited && !isEditing && "bg-amber-400/15 ring-1 ring-inset ring-amber-500/30",
-                      column.dataType.toLowerCase().includes("int") || column.dataType.toLowerCase().includes("decimal") || column.dataType.toLowerCase().includes("numeric")
-                        ? "justify-end"
-                        : "justify-start",
-                    )}
-                    style={{
-                      width: `${width}px`,
-                      minWidth: `${width}px`,
-                      maxWidth: `${width}px`,
-                      flex: "0 0 auto",
-                      boxSizing: "border-box",
-                      height: `${ROW_HEIGHT}px`,
-                    }}
-                    onDoubleClick={() => handleCellDoubleClick(virtualRow.index, columnIndex)}
-                  >
-                    {isEditing ? (
-                      <div className="flex w-full items-center gap-1">
-                        <input
-                          autoFocus
-                          aria-label={`编辑 ${column.name}`}
-                          value={editDraft}
-                          onChange={(event) => setEditDraft(event.target.value)}
-                          onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
-                            if (event.key === "Enter") {
-                              event.preventDefault();
-                              commitEdit();
-                            } else if (event.key === "Escape") {
-                              event.preventDefault();
-                              cancelEdit();
-                            }
-                          }}
-                          className="h-6 min-w-0 flex-1 rounded border border-accent bg-app px-1.5 font-mono text-[11px] text-ink outline-none ring-2 ring-accent/20"
-                        />
-                        <button
-                          type="button"
-                          aria-label="设为 NULL"
-                          title="设为 NULL"
-                          onClick={() => {
-                            if (!editTarget || !onCellEdit) return;
-                            onCellEdit(editTarget.rowIndex, editTarget.columnIndex, { kind: "null" });
-                            setEditTarget(null);
-                          }}
-                          className="shrink-0 rounded bg-raised px-1 py-0.5 font-mono text-[8px] font-semibold text-muted hover:text-ink"
-                        >
-                          NULL
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="提交编辑"
-                          onClick={commitEdit}
-                          className="rounded p-0.5 text-success hover:bg-success/10"
-                        >
-                          <Check size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="取消编辑"
-                          onClick={cancelEdit}
-                          className="rounded p-0.5 text-muted hover:bg-raised"
-                        >
-                          <X size={13} />
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <div className={cn("min-w-0 flex-1", value.kind === "number" ? "text-right" : "")}>
-                          <CellContent value={value} />
-                        </div>
-                        {true ? (
-                          <div className="absolute right-1 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded bg-surface/95 pl-1 shadow-sm group-hover/cell:flex">
-                            {editable ? (
-                              <button
-                                type="button"
-                                aria-label={`编辑单元格 ${virtualRow.index + 1}-${column.name}`}
-                                title="编辑单元格"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  openEditor(virtualRow.index, columnIndex);
-                                }}
-                                className="rounded p-1 text-muted hover:bg-raised hover:text-ink"
-                              >
-                                <Edit3 size={11} />
-                              </button>
-                            ) : null}
-                            <button
-                              type="button"
-                              aria-label={`检查单元格 ${virtualRow.index + 1}-${column.name}`}
-                              title="查看单元格详情"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                if (onInspect) onInspect(virtualRow.index, columnIndex);
-                                else openInspector(virtualRow.index, columnIndex);
-                              }}
-                              className="rounded p-1 text-muted hover:bg-raised hover:text-ink"
-                            >
-                              <Eye size={11} />
-                            </button>
-                          </div>
-                        ) : null}
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })}
-      </div>
-    );
+    setInspectorError(null);
   };
 
   return (
@@ -528,6 +542,8 @@ export function DataGrid({
       ref={scrollRef}
       role="grid"
       aria-label="数据表格"
+      aria-rowcount={rows.length + 1}
+      aria-colcount={columns.length + (showRowNumbers ? 1 : 0)}
       data-testid={testId}
       className={cn("relative min-w-0 overflow-auto bg-surface outline-none", className)}
       style={{ height }}
@@ -546,17 +562,16 @@ export function DataGrid({
               #
             </div>
           ) : null}
-          {table.getHeaderGroups()[0]?.headers.map((header, columnIndex) => {
-            const column = columns[columnIndex];
-            if (!column) return null;
-            const width = columnWidths[column.name] ?? 140;
+          {columnsWithKeys.map(({ column, key, index }) => {
+            const width = columnWidths[key] ?? 140;
             const isSorted = sort?.column === column.name;
-            const numeric = column.dataType.toLowerCase().includes("int") || column.dataType.toLowerCase().includes("decimal") || column.dataType.toLowerCase().includes("numeric");
+            const numeric = isNumericColumn(column);
             return (
               <div
-                key={header.id}
+                key={key}
                 role="columnheader"
-                data-testid={`header-${column.name}`}
+                data-testid={`header-${column.name}${duplicateColumnNames.has(column.name) ? `-${index}` : ""}`}
+                data-column-index={index}
                 className={cn(
                   "group relative flex shrink-0 select-none items-center border-r border-line px-2.5 text-[11px] font-semibold text-ink/90",
                   onSort ? "cursor-pointer hover:bg-raised" : "",
@@ -584,7 +599,7 @@ export function DataGrid({
                   role="separator"
                   aria-orientation="vertical"
                   aria-label={`调整 ${column.name} 列宽`}
-                  onPointerDown={(event) => startResize(event as unknown as MouseEvent, column.name)}
+                  onPointerDown={(event) => startResize(event as unknown as MouseEvent, key)}
                   onClick={(event) => event.stopPropagation()}
                   className="absolute -right-[3px] top-0 z-30 h-full w-[6px] cursor-col-resize hover:bg-accent/40"
                 />
@@ -592,7 +607,92 @@ export function DataGrid({
             );
           })}
         </div>
-        <div role="rowgroup">{renderBody()}</div>
+        <div
+          role="rowgroup"
+          style={{
+            position: "relative",
+            height: `${useStaticFallback ? renderedRows.length * ROW_HEIGHT : rows.length * ROW_HEIGHT}px`,
+            width: `${totalWidth}px`,
+          }}
+        >
+          {rows.length === 0 ? (
+            <div className="flex h-40 items-center justify-center px-6 text-center text-xs text-muted" style={{ width: `${totalWidth}px` }}>
+              {emptyState ?? "暂无数据"}
+            </div>
+          ) : (
+            renderedRows.map((virtualRow) => {
+              const row = rows[virtualRow.index] ?? [];
+              const meta = rowMeta?.[virtualRow.index];
+              const rowState = meta?.kind ?? "none";
+              return (
+                <div
+                  key={virtualRow.key}
+                  role="row"
+                  aria-rowindex={virtualRow.index + 2}
+                  data-index={virtualRow.index}
+                  data-testid={`grid-row-${virtualRow.index}`}
+                  ref={virtualRow.isStatic ? undefined : virtualizer.measureElement}
+                  onClick={() => onSelectRow?.(virtualRow.index)}
+                  style={{
+                    position: virtualRow.isStatic ? "relative" : "absolute",
+                    top: 0,
+                    transform: virtualRow.isStatic ? undefined : `translateY(${virtualRow.start}px)`,
+                    width: `${totalWidth}px`,
+                    height: `${ROW_HEIGHT}px`,
+                  }}
+                  className={cn(
+                    "group flex items-stretch border-b border-line/70 text-[12px] transition-colors",
+                    virtualRow.index % 2 === 1 ? "bg-raised/20" : "bg-surface",
+                    selectedRowIndex === virtualRow.index && "bg-accent/[0.08]",
+                    rowState === "inserted" && "bg-success/10 hover:bg-success/15",
+                    rowState === "updated" && "bg-warning/10 hover:bg-warning/15",
+                    rowState === "deleted" && "bg-danger/10 line-through opacity-70 hover:bg-danger/15",
+                  )}
+                >
+                  {showRowNumbers ? (
+                    <div
+                      className="flex shrink-0 items-center justify-end border-r border-line/70 px-2 font-mono text-[10px] text-muted"
+                      style={{ width: `${ROW_INDEX_WIDTH}px`, minWidth: `${ROW_INDEX_WIDTH}px`, maxWidth: `${ROW_INDEX_WIDTH}px`, flex: "0 0 auto" }}
+                    >
+                      {virtualRow.index + 1}
+                    </div>
+                  ) : null}
+                  {columnsWithKeys.map(({ column, key, index: columnIndex }) => {
+                    const value = row[columnIndex] ?? { kind: "null" };
+                    const width = columnWidths[key] ?? 140;
+                    const isEditing = editTarget?.rowIndex === virtualRow.index && editTarget.columnIndex === columnIndex;
+                    return (
+                      <GridCell
+                        key={key}
+                        value={value}
+                        column={column}
+                        width={width}
+                        isEdited={updatedCells?.has(`${virtualRow.index}:${columnIndex}`) ?? false}
+                        isEditing={isEditing}
+                        editDraft={isEditing ? editDraft : ""}
+                        editError={isEditing ? editError : null}
+                        editable={editable}
+                        rowIndex={virtualRow.index}
+                        columnIndex={columnIndex}
+                        testId={`cell-${virtualRow.index}-${column.name}${duplicateColumnNames.has(column.name) ? `-${columnIndex}` : ""}`}
+                        onStartEdit={openEditor}
+                        onDraftChange={(next) => {
+                          setEditDraft(next);
+                          setEditError(null);
+                        }}
+                        onCommit={commitEdit}
+                        onCancel={cancelEdit}
+                        onSetNull={() => commitSpecial({ kind: "null" })}
+                        onSetEmpty={() => commitSpecial(parseInputToCell(column, ""))}
+                        onInspect={handleInspect}
+                      />
+                    );
+                  })}
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
 
       <Modal
@@ -615,7 +715,7 @@ export function DataGrid({
                 if (!modalCell) return;
                 let content = "";
                 if (modalCell.kind === "bytes") content = modalCell.hex;
-                else if (modalCell.kind === "json") content = safeJsonPretty(modalCell.value).formatted;
+                else if (modalCell.kind === "json") content = parseJsonCell(modalCell.value).formatted;
                 else if (modalCell.kind === "null") content = "";
                 else if (modalCell.kind === "bool") content = String(modalCell.value);
                 else content = modalCell.value;
@@ -635,6 +735,12 @@ export function DataGrid({
                   }}
                 >
                   设为 NULL
+                </Button>
+                <Button
+                  variant="ghost"
+                  onClick={() => setInspectorDraft("")}
+                >
+                  设为空字符串
                 </Button>
                 <Button variant="primary" icon={<Check size={14} />} onClick={saveInspector}>
                   保存

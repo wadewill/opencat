@@ -19,7 +19,7 @@ import {
   Unplug,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ipc } from "../../api/client";
 import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
@@ -29,7 +29,7 @@ import { reportIpcError, useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useTabStore } from "../../stores/useTabStore";
 import type { ConnectionSummary, DatabaseInfo } from "../../types/ipc";
-import { cn, formatNumber } from "../../lib/utils";
+import { CHARSET_COLLATIONS, cn, defaultCollationForCharset, formatNumber } from "../../lib/utils";
 import { ConnectionModal, type ConnectionModalMode } from "../connections/ConnectionModal";
 
 interface MenuState {
@@ -46,6 +46,7 @@ interface MenuItem {
   icon?: React.ReactNode;
   action: () => void;
   danger?: boolean;
+  disabled?: boolean;
   dividerBefore?: boolean;
 }
 
@@ -80,7 +81,12 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   const [createDbTarget, setCreateDbTarget] = useState<string | null>(null);
   const [createDbName, setCreateDbName] = useState("");
   const [createDbCharset, setCreateDbCharset] = useState("utf8mb4");
+  const [createDbCollation, setCreateDbCollation] = useState("utf8mb4_0900_ai_ci");
   const [creatingDb, setCreatingDb] = useState(false);
+  const databaseRequestSerials = useRef<Record<string, number>>({});
+  const schemaRequestSerials = useRef<Record<string, number>>({});
+  const connectionRequestSerials = useRef<Record<string, number>>({});
+  const menuRef = useRef<HTMLDivElement>(null);
   const [dropTarget, setDropTarget] = useState<{ kind: "database" | "table" | "view"; connectionId: string; database: string; table?: string; name: string } | null>(null);
   const [dropConfirmText, setDropConfirmText] = useState("");
   const [dropping, setDropping] = useState(false);
@@ -94,25 +100,48 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
     });
   }, []);
 
+  const nextDatabaseRequest = useCallback((connectionId: string): number => {
+    const next = (databaseRequestSerials.current[connectionId] ?? 0) + 1;
+    databaseRequestSerials.current[connectionId] = next;
+    return next;
+  }, []);
+
+  const nextSchemaRequest = useCallback((connectionId: string, database: string): number => {
+    const key = `${connectionId}:${database}`;
+    const next = (schemaRequestSerials.current[key] ?? 0) + 1;
+    schemaRequestSerials.current[key] = next;
+    return next;
+  }, []);
+
+  const nextConnectionRequest = useCallback((connectionId: string): number => {
+    const next = (connectionRequestSerials.current[connectionId] ?? 0) + 1;
+    connectionRequestSerials.current[connectionId] = next;
+    return next;
+  }, []);
+
   const loadDatabases = useCallback(
     async (connectionId: string): Promise<void> => {
       const key = `db:${connectionId}`;
+      const serial = nextDatabaseRequest(connectionId);
       markLoading(key, true);
       try {
         const databases = await ipc.listDatabases({ connectionId });
+        if (databaseRequestSerials.current[connectionId] !== serial) return;
         useConnectionStore.getState().setDatabases(connectionId, databases);
       } catch (error: unknown) {
+        if (databaseRequestSerials.current[connectionId] !== serial) return;
         reportIpcError(error, "加载数据库列表失败");
       } finally {
-        markLoading(key, false);
+        if (databaseRequestSerials.current[connectionId] === serial) markLoading(key, false);
       }
     },
-    [markLoading],
+    [markLoading, nextDatabaseRequest],
   );
 
   const loadDatabaseObjects = useCallback(
     async (connectionId: string, database: string): Promise<void> => {
       const key = `schema:${connectionId}:${database}`;
+      const serial = nextSchemaRequest(connectionId, database);
       markLoading(key, true);
       try {
         const [tables, views, routines] = await Promise.all([
@@ -120,47 +149,70 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
           ipc.listViews({ connectionId, schema: database }),
           ipc.listRoutines({ connectionId, schema: database }),
         ]);
+        if (schemaRequestSerials.current[`${connectionId}:${database}`] !== serial) return;
         const store = useConnectionStore.getState();
         store.setTables(connectionId, database, tables);
         store.setViews(connectionId, database, views);
         store.setRoutines(connectionId, database, routines);
       } catch (error: unknown) {
+        if (schemaRequestSerials.current[`${connectionId}:${database}`] !== serial) return;
         reportIpcError(error, "加载数据库对象失败");
       } finally {
-        markLoading(key, false);
+        if (schemaRequestSerials.current[`${connectionId}:${database}`] === serial) markLoading(key, false);
       }
     },
-    [markLoading],
+    [markLoading, nextSchemaRequest],
   );
 
   const connect = useCallback(
     async (connectionId: string, expandAfter = false): Promise<void> => {
+      const serial = nextConnectionRequest(connectionId);
       setStatus(connectionId, "connecting");
       try {
         const status = await ipc.connectConnection({ connectionId });
+        if (connectionRequestSerials.current[connectionId] !== serial) return;
         setStatus(connectionId, status);
         useAppStore.getState().pushToast({ kind: "success", title: "连接成功", message: connectionId });
         await loadDatabases(connectionId);
-        if (expandAfter) setExpanded(`conn:${connectionId}`, true);
+        if (connectionRequestSerials.current[connectionId] === serial && expandAfter) setExpanded(`conn:${connectionId}`, true);
       } catch (error: unknown) {
+        if (connectionRequestSerials.current[connectionId] !== serial) return;
         setStatus(connectionId, "error");
         reportIpcError(error, "连接失败");
       }
     },
-    [loadDatabases, setExpanded, setStatus],
+    [loadDatabases, nextConnectionRequest, setExpanded, setStatus],
   );
 
   const disconnect = useCallback(
     async (connectionId: string): Promise<void> => {
+      nextConnectionRequest(connectionId);
+      nextDatabaseRequest(connectionId);
+      for (const key of Object.keys(schemaRequestSerials.current)) {
+        if (key.startsWith(`${connectionId}:`)) schemaRequestSerials.current[key] = (schemaRequestSerials.current[key] ?? 0) + 1;
+      }
       try {
         await ipc.disconnectConnection({ connectionId });
         setStatus(connectionId, "disconnected");
         invalidateConnection(connectionId);
+        setLoadingKeys((previous) => {
+          const next = new Set(previous);
+          for (const key of Array.from(next)) {
+            if (
+              key === "conn:" + connectionId ||
+              key === "db:" + connectionId ||
+              key.startsWith("schema:" + connectionId + ":")
+            ) {
+              next.delete(key);
+            }
+          }
+          return next;
+        });
       } catch (error: unknown) {
         reportIpcError(error, "断开连接失败");
       }
     },
-    [invalidateConnection, setStatus],
+    [invalidateConnection, nextConnectionRequest, nextDatabaseRequest, setStatus],
   );
 
   const toggleConnection = useCallback(
@@ -260,13 +312,17 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
 
   const handleCreateDatabase = async (): Promise<void> => {
     if (!createDbTarget || !createDbName.trim()) return;
+    if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(createDbName.trim())) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "数据库名称无效", message: "只能包含字母、数字、下划线和 $，且不能以数字开头" });
+      return;
+    }
     setCreatingDb(true);
     try {
       const database = await ipc.createDatabase({
         connectionId: createDbTarget,
         name: createDbName.trim(),
         charset: createDbCharset,
-        collation: `${createDbCharset}_0900_ai_ci`,
+        collation: createDbCollation,
       });
       await loadDatabases(createDbTarget);
       useAppStore.getState().pushToast({ kind: "success", title: "数据库已创建", message: database.name });
@@ -285,7 +341,23 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
     try {
       if (dropTarget.kind === "database") {
         await ipc.dropDatabase({ connectionId: dropTarget.connectionId, database: dropTarget.database });
+        for (const key of Object.keys(schemaRequestSerials.current)) {
+          if (key.startsWith(`${dropTarget.connectionId}:${dropTarget.database}`)) {
+            schemaRequestSerials.current[key] = (schemaRequestSerials.current[key] ?? 0) + 1;
+          }
+        }
+        setLoadingKeys((previous) => {
+          const next = new Set(previous);
+          for (const key of Array.from(next)) {
+            if (key.startsWith(`schema:${dropTarget.connectionId}:${dropTarget.database}`)) next.delete(key);
+          }
+          return next;
+        });
         useConnectionStore.getState().invalidateConnection(dropTarget.connectionId);
+        if (useConnectionStore.getState().selectedDatabase[dropTarget.connectionId] === dropTarget.database) {
+          useConnectionStore.getState().setSelectedDatabase(dropTarget.connectionId, null);
+        }
+        useTabStore.getState().closeTabsForDatabase(dropTarget.connectionId, dropTarget.database);
         await loadDatabases(dropTarget.connectionId);
       } else {
         await ipc.dropTable({ connectionId: dropTarget.connectionId, schema: dropTarget.database, table: dropTarget.table ?? dropTarget.name });
@@ -305,30 +377,61 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   const openMenu = (event: React.MouseEvent, state: Omit<MenuState, "x" | "y">): void => {
     event.preventDefault();
     event.stopPropagation();
-    const estimatedHeight =
-      state.kind === "connection"
-        ? 290
-        : state.kind === "database"
-          ? 190
-          : state.kind === "table"
-            ? 280
-            : 170;
     const x = Math.min(event.clientX, Math.max(8, window.innerWidth - MENU_WIDTH - 8));
-    const y = Math.min(event.clientY, Math.max(8, window.innerHeight - estimatedHeight - 8));
+    const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 120));
     setMenu({ ...state, x, y });
   };
 
   useEffect(() => {
     if (!menu) return;
+    const frame = window.requestAnimationFrame(() => {
+      const element = menuRef.current;
+      if (!element) return;
+      const rect = element.getBoundingClientRect();
+      setMenu((current) => {
+        if (!current) return null;
+        const nextX = Math.max(8, Math.min(current.x, window.innerWidth - rect.width - 8));
+        const nextY = Math.max(8, Math.min(current.y, window.innerHeight - rect.height - 8));
+        if (nextX === current.x && nextY === current.y) return current;
+        return { ...current, x: nextX, y: nextY };
+      });
+      const firstItem = element.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])');
+      firstItem?.focus();
+    });
     const close = (): void => setMenu(null);
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") close();
+      if (event.key === "Escape") {
+        close();
+        return;
+      }
+      const element = menuRef.current;
+      if (!element) return;
+      if (event.key === "Enter" || event.key === " ") {
+        const active = document.activeElement as HTMLButtonElement | null;
+        if (active?.getAttribute("role") === "menuitem" && !active.disabled) {
+          event.preventDefault();
+          active.click();
+        }
+        return;
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+      const items = Array.from(element.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'));
+      if (items.length === 0) return;
+      event.preventDefault();
+      const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIndex = activeIndex;
+      if (event.key === "ArrowDown") nextIndex = (activeIndex + 1 + items.length) % items.length;
+      else if (event.key === "ArrowUp") nextIndex = (activeIndex - 1 + items.length) % items.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else nextIndex = items.length - 1;
+      items[nextIndex]?.focus();
     };
     window.addEventListener("pointerdown", close);
     window.addEventListener("resize", close);
     window.addEventListener("scroll", close, true);
     window.addEventListener("keydown", onKey);
     return () => {
+      window.cancelAnimationFrame(frame);
       window.removeEventListener("pointerdown", close);
       window.removeEventListener("resize", close);
       window.removeEventListener("scroll", close, true);
@@ -354,6 +457,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
     const { kind, connectionId, database, name } = menu;
     const connection = connections.find((item) => item.id === connectionId);
     const isConnected = (statuses[connectionId] ?? "disconnected") === "connected";
+    const readOnly = Boolean(connection?.readOnly);
     if (kind === "connection") {
       return [
         {
@@ -367,7 +471,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
         { label: "复制连接", icon: <Copy size={13} />, action: () => {
           if (connection) setConnectionModal({ open: true, mode: "duplicate", connection });
         } },
-        { label: "新建数据库", icon: <FolderPlus size={13} />, action: () => setCreateDbTarget(connectionId) },
+        { label: "新建数据库", icon: <FolderPlus size={13} />, disabled: readOnly, action: () => setCreateDbTarget(connectionId) },
         { label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, connection?.database ?? null) },
         { label: "刷新", icon: <RefreshCw size={13} />, action: () => void handleRefreshConnection(connectionId) },
         {
@@ -377,10 +481,25 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
           dividerBefore: true,
           action: () => {
             void ipc.deleteConnection({ id: connectionId }).then(async () => {
-              removeConnection(connectionId);
+              connectionRequestSerials.current[connectionId] = (connectionRequestSerials.current[connectionId] ?? 0) + 1;
+              databaseRequestSerials.current[connectionId] = (databaseRequestSerials.current[connectionId] ?? 0) + 1;
+              for (const key of Object.keys(schemaRequestSerials.current)) {
+                if (key.startsWith(`${connectionId}:`)) schemaRequestSerials.current[key] = (schemaRequestSerials.current[key] ?? 0) + 1;
+              }
+              setLoadingKeys((previous) => {
+                const next = new Set(previous);
+                for (const key of Array.from(next)) {
+                  if (key === `conn:${connectionId}` || key === `db:${connectionId}` || key.startsWith(`schema:${connectionId}:`)) next.delete(key);
+                }
+                return next;
+              });
               useTabStore.getState().closeTabsForConnection(connectionId);
+              removeConnection(connectionId);
               const list = await ipc.listConnections();
               setConnections(list);
+              if (!useConnectionStore.getState().selectedConnectionId && list[0]) {
+                useConnectionStore.getState().selectConnection(list[0].id);
+              }
               useAppStore.getState().pushToast({ kind: "success", title: "连接已删除", message: connection?.name });
             }).catch((error: unknown) => reportIpcError(error, "删除连接失败"));
           },
@@ -390,12 +509,13 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
     if (kind === "database") {
       return [
         { label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, database ?? null) },
-        { label: "新建表", icon: <Plus size={13} />, action: () => onCreateTable(connectionId, database ?? "") },
+        { label: "新建表", icon: <Plus size={13} />, disabled: readOnly, action: () => onCreateTable(connectionId, database ?? "") },
         { label: "刷新", icon: <RefreshCw size={13} />, action: () => void handleRefreshSchema(connectionId, database ?? "") },
         {
           label: "删除数据库",
           icon: <Trash2 size={13} />,
           danger: true,
+          disabled: readOnly,
           dividerBefore: true,
           action: () => {
             if (!database) return;
@@ -419,6 +539,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
           label: "删除表",
           icon: <Trash2 size={13} />,
           danger: true,
+          disabled: readOnly,
           dividerBefore: true,
           action: () => {
             setDropConfirmText("");
@@ -437,6 +558,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
           label: "删除视图",
           icon: <Trash2 size={13} />,
           danger: true,
+          disabled: readOnly,
           dividerBefore: true,
           action: () => {
             setDropConfirmText("");
@@ -446,7 +568,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
       ];
     }
     return [{ label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, database ?? null) }];
-  }, [connections, handleRefreshConnection, handleRefreshSchema, menu, onCreateTable, openQuery, removeConnection, selectedConnectionId, setConnections, statuses, toggleConnection]);
+  }, [connections, handleRefreshConnection, handleRefreshSchema, menu, nextConnectionRequest, nextDatabaseRequest, onCreateTable, openQuery, removeConnection, selectedConnectionId, setConnections, statuses, toggleConnection]);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface" data-testid="object-explorer">
@@ -615,6 +737,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
 
       {menu ? (
         <div
+          ref={menuRef}
           role="menu"
           data-testid="context-menu"
           style={{ left: menu.x, top: menu.y, width: MENU_WIDTH }}
@@ -628,12 +751,22 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
               <button
                 type="button"
                 role="menuitem"
+                disabled={item.disabled}
+                title={item.disabled ? "只读连接不允许执行写操作" : undefined}
                 onClick={() => {
+                  if (item.disabled) return;
+                  setMenu(null);
+                  item.action();
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" && event.key !== " ") return;
+                  event.preventDefault();
+                  if (item.disabled) return;
                   setMenu(null);
                   item.action();
                 }}
                 className={cn(
-                  "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors",
+                  "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-35",
                   item.danger ? "text-danger hover:bg-danger/10" : "text-ink hover:bg-raised",
                 )}
               >
@@ -684,12 +817,25 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
             <select
               aria-label="字符集"
               value={createDbCharset}
-              onChange={(event) => setCreateDbCharset(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value;
+                setCreateDbCharset(next);
+                setCreateDbCollation(defaultCollationForCharset(next));
+              }}
               className="h-9 w-full rounded-md border border-line bg-app px-3 text-xs text-ink outline-none focus:border-accent"
             >
-              <option value="utf8mb4">utf8mb4</option>
-              <option value="utf8mb3">utf8mb3</option>
-              <option value="latin1">latin1</option>
+              {Object.keys(CHARSET_COLLATIONS).map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </label>
+          <label className="block space-y-1.5">
+            <span className="text-[11px] font-medium text-muted">排序规则</span>
+            <select
+              aria-label="排序规则"
+              value={createDbCollation}
+              onChange={(event) => setCreateDbCollation(event.target.value)}
+              className="h-9 w-full rounded-md border border-line bg-app px-3 text-xs text-ink outline-none focus:border-accent"
+            >
+              {(CHARSET_COLLATIONS[createDbCharset] ?? []).map((item) => <option key={item} value={item}>{item}</option>)}
             </select>
           </label>
         </div>

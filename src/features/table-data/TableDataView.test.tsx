@@ -91,7 +91,7 @@ describe("TableDataView", () => {
     expect(latest.dirty).toBe(true);
 
     rerender(<TableDataView tab={latest} />);
-    fireEvent.click(screen.getByRole("button", { name: /预览 & 保存/ }));
+    fireEvent.click(screen.getByRole("button", { name: /预览 & 保存修改/ }));
     const modal = await screen.findByTestId("sql-preview-modal");
     expect(within(modal).getByText(/INSERT INTO/)).toBeInTheDocument();
     expect(within(modal).getByText(/新用户 🚀/)).toBeInTheDocument();
@@ -109,5 +109,63 @@ describe("TableDataView", () => {
     expect(await screen.findByTestId("no-pk-banner")).toBeInTheDocument();
     expect(screen.getByText(/没有主键/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /新增行/ })).toBeDisabled();
+  });
+});
+
+describe("TableDataView read-only, empty string, and validation semantics", () => {
+  it("disables write controls and explains read-only connections", async () => {
+    const list = await ipc.listConnections();
+    useConnectionStore.setState({
+      connections: list,
+      statuses: { "conn-staging": "connected" },
+      selectedConnectionId: "conn-staging",
+      selectedDatabase: {},
+      caches: {},
+      expandedNodes: {},
+      filterQuery: "",
+    });
+    const tabId = useTabStore.getState().openTableData({ connectionId: "conn-staging", database: "analytics", table: "events" });
+    const tab = useTabStore.getState().tabs.find((item) => item.id === tabId) as TableDataTab;
+    render(<TableDataView tab={tab} />);
+    await screen.findByText(/只读连接/);
+    expect(screen.getByRole("button", { name: /新增行/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /删除行/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /预览 & 保存修改/ })).toBeDisabled();
+  });
+
+  it("preserves intentional empty strings in inserted rows instead of converting them to NULL", async () => {
+    const tab = await setupTable();
+    render(<Harness tabId={tab.id} />);
+    await screen.findByText("9007199254740993");
+    fireEvent.click(screen.getByRole("button", { name: /新增行/ }));
+    const latest = useTabStore.getState().tabs.find((item) => item.id === tab.id) as TableDataTab;
+    expect(latest.addedRows[0]?.[1]).toEqual({ kind: "text", value: "" });
+
+    const applySpy = vi.spyOn(ipc, "applyTableChanges").mockResolvedValue({
+      previewOnly: true,
+      statements: [],
+      applied: false,
+      affectedRows: 0,
+      executionTimeMs: 1,
+    });
+    // Harness already renders the view; the new row is present in its tab state.
+    fireEvent.click(screen.getByRole("button", { name: /预览 & 保存修改/ }));
+    await waitFor(() => expect(applySpy).toHaveBeenCalled());
+    const mutations = applySpy.mock.calls[0]?.[0]?.mutations ?? [];
+    expect(mutations[0]).toMatchObject({ kind: "insert", values: expect.objectContaining({ name: { kind: "text", value: "" } }) });
+    applySpy.mockRestore();
+  });
+
+  it("maps literal text NULL to a text cell and offers explicit NULL/empty actions", async () => {
+    const { DataGrid } = await import("../../components/DataGrid");
+    const cols = [{ name: "note", columnType: "varchar(20)", dataType: "varchar", nullable: true, isPrimaryKey: false, isUnsigned: false, isBinary: false }];
+    const onCellEdit = vi.fn();
+    render(<DataGrid columns={cols} rows={[[{ kind: "text", value: "NULL" }]]} editable onCellEdit={onCellEdit} />);
+    fireEvent.click(screen.getByLabelText("编辑单元格 1-note"));
+    fireEvent.click(screen.getByLabelText("设为 NULL"));
+    expect(onCellEdit).toHaveBeenLastCalledWith(0, 0, { kind: "null" });
+    fireEvent.click(screen.getByLabelText("编辑单元格 1-note"));
+    fireEvent.click(screen.getByLabelText("设为空字符串"));
+    expect(onCellEdit).toHaveBeenLastCalledWith(0, 0, { kind: "text", value: "" });
   });
 });

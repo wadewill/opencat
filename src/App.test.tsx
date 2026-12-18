@@ -52,4 +52,27 @@ describe("OpenCat shell", () => {
       expect(cached?.some((database) => database.name === "opencat_demo")).toBe(true);
     });
   });
+
+  it("lazy-mounts workspace panes on first activation and keeps them mounted afterwards", async () => {
+    render(<App />);
+    expect(await screen.findByText("本地开发 MySQL", {}, { timeout: 2000 })).toBeInTheDocument();
+
+    const firstId = useTabStore.getState().openQuery({ connectionId: "conn-local", database: "opencat_demo", title: "Query A" });
+    await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(1));
+
+    // Add a second tab without activating it: it must not mount an editor.
+    const secondId = useTabStore.getState().openQuery({ connectionId: "conn-local", database: "opencat_demo", title: "Query B" });
+    useTabStore.setState((state) => ({
+      tabs: state.tabs,
+      activeTabId: firstId,
+    }));
+    await waitFor(() => expect(useTabStore.getState().tabs).toHaveLength(2));
+    expect(screen.queryAllByLabelText("SQL 查询编辑器")).toHaveLength(1);
+
+    // Activate the second tab: both panes stay mounted, only one is visible.
+    useTabStore.getState().setActiveTab(secondId);
+    await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(2));
+    useTabStore.getState().setActiveTab(firstId);
+    await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(2));
+  });
 });

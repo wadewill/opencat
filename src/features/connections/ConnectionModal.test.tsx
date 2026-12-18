@@ -71,3 +71,50 @@ describe("ConnectionModal", () => {
     expect(useConnectionStore.getState().connections.some((item) => item.name === "新连接")).toBe(true);
   });
 });
+
+describe("ConnectionModal configuration loading races", () => {
+  it("resets loading on open/close and ignores stale edit responses after switching to create", async () => {
+    const list = await ipc.listConnections();
+    const target = list.find((item) => item.id === "conn-local")!;
+    let resolveConfig: ((value: Awaited<ReturnType<typeof ipc.getConnection>>) => void) | null = null;
+    const pending = new Promise<Awaited<ReturnType<typeof ipc.getConnection>>>((resolve) => {
+      resolveConfig = resolve;
+    });
+    const getSpy = vi.spyOn(ipc, "getConnection").mockReturnValue(pending);
+
+    const { rerender } = render(<ConnectionModal open mode="edit" connection={target} onClose={() => undefined} />);
+    expect(screen.getByText("正在读取连接配置…")).toBeInTheDocument();
+
+    // Interrupt by switching to create mode; the spinner must clear even while
+    // the stale request is still pending.
+    rerender(<ConnectionModal open mode="create" connection={null} onClose={() => undefined} />);
+    expect(screen.queryByText("正在读取连接配置…")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存连接" })).not.toBeDisabled();
+
+    // A stale response resolving later must not overwrite the create form.
+    (resolveConfig as ((value: Awaited<ReturnType<typeof ipc.getConnection>>) => void) | null)?.({
+      id: "conn-local",
+      name: "STALE SERVER NAME",
+      host: "stale-host",
+      port: 3306,
+      username: "stale-user",
+      password: "stale-pass",
+      database: "stale_db",
+      sslMode: "disabled",
+      connectTimeoutSecs: 3,
+      readOnly: false,
+      color: null,
+    });
+    await waitFor(() => expect(screen.queryByText("正在读取连接配置…")).not.toBeInTheDocument());
+    expect(screen.queryByDisplayValue("STALE SERVER NAME")).not.toBeInTheDocument();
+
+    // Close and reopen must also reset loading and allow a new request.
+    rerender(<ConnectionModal open mode="edit" connection={target} onClose={() => undefined} />);
+    expect(screen.getByText("正在读取连接配置…")).toBeInTheDocument();
+    rerender(<ConnectionModal open={false} mode="edit" connection={target} onClose={() => undefined} />);
+    rerender(<ConnectionModal open mode="create" connection={null} onClose={() => undefined} />);
+    expect(screen.queryByText("正在读取连接配置…")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存连接" })).not.toBeDisabled();
+    getSpy.mockRestore();
+  });
+});

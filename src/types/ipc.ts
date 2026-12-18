@@ -1,6 +1,7 @@
 export type ErrorCode =
   | "NOT_IMPLEMENTED"
   | "INVALID_INPUT"
+  | "READ_ONLY"
   | "CONNECTION_FAILED"
   | "QUERY_FAILED"
   | "QUERY_CANCELLED"
@@ -354,12 +355,26 @@ export interface ApplyChangesResponse {
 
 export type ExportFormat = "csv" | "json" | "sqlInsert";
 
+export type ExportSource =
+  | { kind: "query"; sql: string }
+  | {
+      kind: "resultSet";
+      columns: string[];
+      rows: CellValue[][];
+      truncated: boolean;
+      statement?: string | null;
+    };
+
 export interface ExportRequest {
   connectionId: string;
+  queryId?: string | null;
   schema?: string | null;
-  sql: string;
+  sql?: string | null;
+  source?: ExportSource | null;
   format: ExportFormat;
+  tableName?: string | null;
   destinationPath?: string | null;
+  overwrite?: boolean | null;
   includeHeaders: boolean;
   nullAs?: string | null;
   maxRows?: number | null;
@@ -539,6 +554,7 @@ export type CommandResponse<K extends CommandName> = IpcContract[K]["response"];
 export const APP_ERROR_CODES: readonly ErrorCode[] = [
   "NOT_IMPLEMENTED",
   "INVALID_INPUT",
+  "READ_ONLY",
   "CONNECTION_FAILED",
   "QUERY_FAILED",
   "QUERY_CANCELLED",

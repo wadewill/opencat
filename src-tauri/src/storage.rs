@@ -50,6 +50,69 @@ struct StoredConnection {
     color: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredHistoryItem {
+    #[serde(flatten)]
+    item: QueryHistoryItem,
+    #[serde(default)]
+    sql_ciphertext: Option<String>,
+}
+
+impl StoredHistoryItem {
+    fn from_item(service: &StorageService, item: QueryHistoryItem) -> AppResult<Self> {
+        let ciphertext = service.encrypt_secret(&item.sql)?;
+        Ok(Self {
+            item: QueryHistoryItem {
+                sql: String::new(),
+                ..item
+            },
+            sql_ciphertext: Some(ciphertext),
+        })
+    }
+
+    fn decrypt(self, service: &StorageService) -> AppResult<QueryHistoryItem> {
+        if let Some(ciphertext) = self.sql_ciphertext {
+            let sql = service.decrypt_secret(&ciphertext)?;
+            Ok(QueryHistoryItem { sql, ..self.item })
+        } else {
+            // Legacy plaintext file: transparently migrate it on the next write.
+            Ok(self.item)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSavedQuery {
+    #[serde(flatten)]
+    item: SavedQueryItem,
+    #[serde(default)]
+    sql_ciphertext: Option<String>,
+}
+
+impl StoredSavedQuery {
+    fn from_item(service: &StorageService, item: SavedQueryItem) -> AppResult<Self> {
+        let ciphertext = service.encrypt_secret(&item.sql)?;
+        Ok(Self {
+            item: SavedQueryItem {
+                sql: String::new(),
+                ..item
+            },
+            sql_ciphertext: Some(ciphertext),
+        })
+    }
+
+    fn decrypt(self, service: &StorageService) -> AppResult<SavedQueryItem> {
+        if let Some(ciphertext) = self.sql_ciphertext {
+            let sql = service.decrypt_secret(&ciphertext)?;
+            Ok(SavedQueryItem { sql, ..self.item })
+        } else {
+            Ok(self.item)
+        }
+    }
+}
+
 impl StoredConnection {
     fn summary(&self) -> ConnectionSummary {
         ConnectionSummary {
@@ -115,15 +178,21 @@ impl StorageService {
             data.loaded_connections = true;
         }
         if !data.loaded_history {
-            let history: Vec<QueryHistoryItem> =
+            let history: Vec<StoredHistoryItem> =
                 read_json_or_default(&self.dir.join(HISTORY_FILE))?;
-            data.history = history;
+            data.history = history
+                .into_iter()
+                .map(|item| item.decrypt(self))
+                .collect::<AppResult<Vec<_>>>()?;
             data.loaded_history = true;
         }
         if !data.loaded_saved_queries {
-            let saved: Vec<SavedQueryItem> =
+            let saved: Vec<StoredSavedQuery> =
                 read_json_or_default(&self.dir.join(SAVED_QUERIES_FILE))?;
-            data.saved_queries = saved;
+            data.saved_queries = saved
+                .into_iter()
+                .map(|item| item.decrypt(self))
+                .collect::<AppResult<Vec<_>>>()?;
             data.loaded_saved_queries = true;
         }
         Ok(())
@@ -230,7 +299,11 @@ impl StorageService {
             let excess = data.history.len() - MAX_HISTORY_ENTRIES;
             data.history.drain(0..excess);
         }
-        self.write_json_locked(&data.history, HISTORY_FILE)
+        let mut stored = Vec::with_capacity(data.history.len());
+        for item in &data.history {
+            stored.push(StoredHistoryItem::from_item(self, item.clone())?);
+        }
+        self.write_json_locked(&stored, HISTORY_FILE)
     }
 
     pub async fn list_query_history(
@@ -262,7 +335,7 @@ impl StorageService {
         } else {
             data.history.clear();
         }
-        self.write_json_locked(&data.history, HISTORY_FILE)
+        self.write_json_locked(&Vec::<StoredHistoryItem>::new(), HISTORY_FILE)
     }
 
     pub async fn save_query(&self, request: SaveQueryRequest) -> AppResult<SavedQueryItem> {
@@ -294,7 +367,11 @@ impl StorageService {
             existing.tags = normalize_tags(request.tags);
             existing.updated_at = now;
             let saved = existing.clone();
-            self.write_json_locked(&data.saved_queries, SAVED_QUERIES_FILE)?;
+            let mut stored = Vec::with_capacity(data.saved_queries.len());
+            for item in &data.saved_queries {
+                stored.push(StoredSavedQuery::from_item(self, item.clone())?);
+            }
+            self.write_json_locked(&stored, SAVED_QUERIES_FILE)?;
             return Ok(saved);
         }
 
@@ -310,7 +387,11 @@ impl StorageService {
             updated_at: now,
         };
         data.saved_queries.push(saved.clone());
-        self.write_json_locked(&data.saved_queries, SAVED_QUERIES_FILE)?;
+        let mut stored = Vec::with_capacity(data.saved_queries.len());
+        for item in &data.saved_queries {
+            stored.push(StoredSavedQuery::from_item(self, item.clone())?);
+        }
+        self.write_json_locked(&stored, SAVED_QUERIES_FILE)?;
         Ok(saved)
     }
 
@@ -332,7 +413,11 @@ impl StorageService {
                 "Saved query '{id}' was not found"
             )));
         }
-        self.write_json_locked(&data.saved_queries, SAVED_QUERIES_FILE)
+        let mut stored = Vec::with_capacity(data.saved_queries.len());
+        for item in &data.saved_queries {
+            stored.push(StoredSavedQuery::from_item(self, item.clone())?);
+        }
+        self.write_json_locked(&stored, SAVED_QUERIES_FILE)
     }
 
     fn write_json_locked<T: Serialize>(&self, value: &T, file_name: &str) -> AppResult<()> {
@@ -342,16 +427,27 @@ impl StorageService {
         atomic_write(&self.dir.join(file_name), &serialized)
     }
 
+    fn load_existing_key(&self, key_path: &Path) -> AppResult<Option<[u8; 32]>> {
+        let bytes = match fs::read(key_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(AppError::storage_failed(format!(
+                    "Failed to read encryption key: {error}"
+                )))
+            }
+        };
+        restrict_file_permissions(key_path)?;
+        let key: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| AppError::storage_failed("Encryption key file has an invalid length"))?;
+        Ok(Some(key))
+    }
+
     fn load_or_create_key(&self) -> AppResult<[u8; 32]> {
         let key_path = self.dir.join(KEY_FILE);
-        if key_path.exists() {
-            let bytes = fs::read(&key_path).map_err(|error| {
-                AppError::storage_failed(format!("Failed to read encryption key: {error}"))
-            })?;
-            restrict_file_permissions(&key_path)?;
-            let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                AppError::storage_failed("Encryption key file has an invalid length")
-            })?;
+        if let Some(key) = self.load_existing_key(&key_path)? {
             return Ok(key);
         }
 
@@ -359,24 +455,59 @@ impl StorageService {
         SystemRandom::new()
             .fill(&mut key)
             .map_err(|_| AppError::storage_failed("Failed to generate local encryption key"))?;
+        let temp_path = self
+            .dir
+            .join(format!(".{KEY_FILE}.{}.tmp", Uuid::new_v4().simple()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let mut file = options.open(&key_path).map_err(|error| {
+        let mut file = options.open(&temp_path).map_err(|error| {
             AppError::storage_failed(format!("Failed to create encryption key: {error}"))
         })?;
-        file.write_all(&key).map_err(|error| {
-            AppError::storage_failed(format!("Failed to write encryption key: {error}"))
-        })?;
-        file.sync_all().map_err(|error| {
-            AppError::storage_failed(format!("Failed to sync encryption key: {error}"))
-        })?;
-        restrict_file_permissions(&key_path)?;
-        Ok(key)
+        let write_result: AppResult<()> = (|| {
+            file.write_all(&key).map_err(|error| {
+                AppError::storage_failed(format!("Failed to write encryption key: {error}"))
+            })?;
+            file.sync_all().map_err(|error| {
+                AppError::storage_failed(format!("Failed to sync encryption key: {error}"))
+            })?;
+            drop(file);
+            restrict_file_permissions(&temp_path)?;
+            match fs::hard_link(&temp_path, &key_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&temp_path);
+                    sync_directory(&self.dir)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&temp_path);
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&temp_path);
+                    Err(AppError::storage_failed(format!(
+                        "Failed to publish encryption key: {error}"
+                    )))
+                }
+            }
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+        if let Some(existing) = self.load_existing_key(&key_path)? {
+            return Ok(existing);
+        }
+        Err(AppError::storage_failed(
+            "Encryption key creation did not publish a valid key",
+        ))
     }
 
     fn encrypt_password(&self, password: &str) -> AppResult<String> {
+        self.encrypt_secret(password)
+    }
+
+    fn encrypt_secret(&self, plaintext: &str) -> AppResult<String> {
         let key_bytes = self.load_or_create_key()?;
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
             .map_err(|_| AppError::storage_failed("Failed to initialize local encryption key"))?;
@@ -387,9 +518,9 @@ impl StorageService {
             .map_err(|_| AppError::storage_failed("Failed to generate encryption nonce"))?;
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
-        let mut in_out = password.as_bytes().to_vec();
+        let mut in_out = plaintext.as_bytes().to_vec();
         key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
-            .map_err(|_| AppError::storage_failed("Failed to encrypt connection password"))?;
+            .map_err(|_| AppError::storage_failed("Failed to encrypt local storage value"))?;
 
         let mut payload = Vec::with_capacity(NONCE_LEN + in_out.len());
         payload.extend_from_slice(&nonce_bytes);
@@ -398,10 +529,14 @@ impl StorageService {
     }
 
     fn decrypt_password(&self, ciphertext: &str) -> AppResult<String> {
+        self.decrypt_secret(ciphertext)
+    }
+
+    fn decrypt_secret(&self, ciphertext: &str) -> AppResult<String> {
         let payload = hex_decode(ciphertext)?;
         if payload.len() < NONCE_LEN {
             return Err(AppError::storage_failed(
-                "Stored connection password is malformed",
+                "Stored encrypted value is malformed",
             ));
         }
         let (nonce_bytes, encrypted) = payload.split_at(NONCE_LEN);
@@ -416,12 +551,9 @@ impl StorageService {
         let mut in_out = encrypted.to_vec();
         let plaintext = key
             .open_in_place(nonce, Aad::empty(), &mut in_out)
-            .map_err(|_| {
-                AppError::storage_failed("Failed to decrypt stored connection password")
-            })?;
-        String::from_utf8(plaintext.to_vec()).map_err(|_| {
-            AppError::storage_failed("Decrypted connection password is not valid UTF-8")
-        })
+            .map_err(|_| AppError::storage_failed("Failed to decrypt stored value"))?;
+        String::from_utf8(plaintext.to_vec())
+            .map_err(|_| AppError::storage_failed("Decrypted stored value is not valid UTF-8"))
     }
 }
 
@@ -892,6 +1024,260 @@ mod tests {
                     .starts_with("saved_queries.json.corrupt-")
             });
         assert!(preserved, "corrupt file should be preserved for inspection");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn history_and_saved_queries_are_encrypted_at_rest_and_round_trip() {
+        let dir = temp_dir();
+        let service = StorageService::with_dir(&dir).expect("storage should initialize");
+        let history_secret = "SELECT * FROM users WHERE token = 'top-secret-token'";
+        service
+            .record_history(QueryHistoryItem {
+                id: String::new(),
+                connection_id: "conn-1".to_string(),
+                schema: Some("app".to_string()),
+                sql: history_secret.to_string(),
+                executed_at: "2026-01-01T00:00:00Z".to_string(),
+                duration_ms: 2,
+                row_count: 1,
+                success: true,
+                error_message: None,
+            })
+            .await
+            .expect("history write should succeed");
+
+        let history_raw = fs::read_to_string(dir.join("query_history.json")).expect("history file");
+        assert!(
+            !history_raw.contains("top-secret-token"),
+            "history SQL leaked plaintext"
+        );
+        assert!(!history_raw.contains(history_secret));
+        assert!(history_raw.contains("sqlCiphertext"));
+
+        let listed = service
+            .list_query_history(None, None)
+            .await
+            .expect("history should decrypt");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].sql, history_secret);
+
+        // A fresh service instance decrypts from disk without the in-memory cache.
+        let reopened = StorageService::with_dir(&dir).expect("reopen storage");
+        let reopened_history = reopened
+            .list_query_history(None, None)
+            .await
+            .expect("history should decrypt after reopen");
+        assert_eq!(reopened_history[0].sql, history_secret);
+
+        let saved_sql = "SELECT secret_column FROM secrets WHERE api_key = 'abc123'";
+        let saved = service
+            .save_query(SaveQueryRequest {
+                id: None,
+                name: "Secrets".to_string(),
+                description: None,
+                sql: saved_sql.to_string(),
+                connection_id: None,
+                schema: None,
+                tags: Vec::new(),
+            })
+            .await
+            .expect("save query");
+        let saved_raw = fs::read_to_string(dir.join("saved_queries.json")).expect("saved file");
+        assert!(
+            !saved_raw.contains("abc123"),
+            "saved query SQL leaked plaintext"
+        );
+        assert!(!saved_raw.contains(saved_sql));
+        assert!(saved_raw.contains("sqlCiphertext"));
+
+        let reopened_after_save = StorageService::with_dir(&dir).expect("reopen after save");
+        let reopened_saved = reopened_after_save
+            .list_saved_queries()
+            .await
+            .expect("saved queries should decrypt after reopen");
+        assert_eq!(reopened_saved.len(), 1);
+        assert_eq!(reopened_saved[0].id, saved.id);
+        assert_eq!(reopened_saved[0].sql, saved_sql);
+
+        // Tampering with ciphertext must fail integrity verification rather than
+        // returning corrupted SQL.
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&saved_raw).expect("saved query JSON should parse");
+        let ciphertext = parsed[0]["sqlCiphertext"]
+            .as_str()
+            .expect("sqlCiphertext should be present")
+            .to_string();
+        let mut chars = ciphertext.chars().collect::<Vec<_>>();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'a' { 'b' } else { 'a' };
+        parsed[0]["sqlCiphertext"] = serde_json::Value::String(chars.into_iter().collect());
+        fs::write(
+            dir.join("saved_queries.json"),
+            serde_json::to_vec_pretty(&parsed).expect("serialize tampered"),
+        )
+        .expect("write tampered file");
+        let tampered_service = StorageService::with_dir(&dir).expect("storage reopen");
+        let tampered_result = tampered_service.list_saved_queries().await;
+        assert!(
+            tampered_result.is_err(),
+            "tampered ciphertext must fail authentication"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_plaintext_history_and_saved_queries_read_and_migrate() {
+        let dir = temp_dir();
+        let service = StorageService::with_dir(&dir).expect("storage should initialize");
+        let legacy_sql = "SELECT legacy_secret FROM t";
+        let legacy_history = format!(
+            r#"[{{"id":"h1","connectionId":"conn-1","schema":null,"sql":"{legacy_sql}","executedAt":"2026-01-01T00:00:00Z","durationMs":1,"rowCount":1,"success":true,"errorMessage":null}}]"#
+        );
+        fs::write(dir.join("query_history.json"), legacy_history).expect("write legacy history");
+        let listed = service
+            .list_query_history(None, None)
+            .await
+            .expect("legacy plaintext history should load");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].sql, legacy_sql);
+
+        // Next write migrates the file to encrypted form.
+        service
+            .record_history(QueryHistoryItem {
+                id: String::new(),
+                connection_id: "conn-1".to_string(),
+                schema: None,
+                sql: "SELECT 2".to_string(),
+                executed_at: "2026-01-02T00:00:00Z".to_string(),
+                duration_ms: 1,
+                row_count: 1,
+                success: true,
+                error_message: None,
+            })
+            .await
+            .expect("history write");
+        let migrated_raw =
+            fs::read_to_string(dir.join("query_history.json")).expect("migrated file");
+        assert!(!migrated_raw.contains(legacy_sql));
+        assert!(migrated_raw.contains("sqlCiphertext"));
+
+        let legacy_saved = r#"[{"id":"s1","name":"Legacy","description":null,"sql":"SELECT api_key FROM secrets","connectionId":null,"schema":null,"tags":[],"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}]"#;
+        fs::write(dir.join("saved_queries.json"), legacy_saved).expect("write legacy saved");
+        let fresh = StorageService::with_dir(&dir).expect("fresh storage");
+        let saved = fresh
+            .list_saved_queries()
+            .await
+            .expect("legacy saved loads");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].sql, "SELECT api_key FROM secrets");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_key_creation_is_race_safe_and_leaves_single_valid_key() {
+        let dir = temp_dir();
+        let service = StorageService::with_dir(&dir).expect("storage should initialize");
+        let key_path = dir.join(".opencat.key");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let service_clone = service.clone();
+            let barrier_clone = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier_clone.wait();
+                service_clone
+                    .encrypt_secret("shared-secret")
+                    .expect("concurrent encryption should succeed")
+            }));
+        }
+        let ciphertexts = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread should not panic"))
+            .collect::<Vec<_>>();
+        assert_eq!(ciphertexts.len(), 8);
+
+        let key_bytes = fs::read(&key_path).expect("key file should exist");
+        assert_eq!(key_bytes.len(), 32, "key must be complete 32-byte material");
+        // Every caller must have used the same published key.
+        for ciphertext in ciphertexts {
+            assert_eq!(
+                service.decrypt_secret(&ciphertext).expect("decrypt"),
+                "shared-secret"
+            );
+        }
+        // Temp key fragments are cleaned up.
+        let leftovers = fs::read_dir(&dir)
+            .expect("data dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "no temporary key files should remain");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_existing_key_is_rejected_without_partial_ambiguity() {
+        let dir = temp_dir();
+        let service = StorageService::with_dir(&dir).expect("storage");
+        let _ = service.encrypt_secret("seed").expect("publish valid key");
+        let key_path = dir.join(".opencat.key");
+        fs::write(&key_path, b"short").expect("write invalid key");
+        let bad = service
+            .encrypt_secret("again")
+            .expect_err("invalid key length must be rejected");
+        assert_eq!(bad.code(), crate::error::ErrorCode::StorageFailed);
+        assert_eq!(fs::read(&key_path).expect("key exists").len(), 5);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn encryption_key_file_is_private_and_not_created_on_reopen() {
+        let dir = temp_dir();
+        let first = StorageService::with_dir(&dir).expect("storage");
+        let cipher = first.encrypt_secret("hello").expect("encrypt");
+        let key_path = dir.join(".opencat.key");
+        let original = fs::read(&key_path).expect("key exists");
+        let second = StorageService::with_dir(&dir).expect("reopen");
+        assert_eq!(second.decrypt_secret(&cipher).expect("decrypt"), "hello");
+        assert_eq!(fs::read(&key_path).expect("key still exists"), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_creation_failure_leaves_no_partial_key_or_temp_fragment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let service = StorageService::with_dir(&dir).expect("storage should initialize");
+        let key_path = dir.join(".opencat.key");
+        let _ = fs::remove_file(&key_path);
+
+        // Make the directory read-only so key publication cannot succeed.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("chmod");
+        let result = service.encrypt_secret("partial-write-check");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("restore chmod");
+        assert!(
+            result.is_err(),
+            "read-only directory must fail key creation"
+        );
+        assert!(!key_path.exists(), "no partial key file may be published");
+        let leftovers = fs::read_dir(&dir)
+            .expect("data dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "no temporary key fragments may remain");
         let _ = fs::remove_dir_all(dir);
     }
 }

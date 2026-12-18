@@ -112,9 +112,18 @@ export function TableDataView({ tab }: TableDataViewProps) {
 
   const rows = useMemo(() => {
     const base = data?.rows ?? [];
-    const inserted = tab.addedRows.map((row) => [...row]);
-    return [...inserted, ...base].map((row) => row.map((cell) => ({ ...cell })));
+    if (tab.addedRows.length === 0) return base;
+    return [...tab.addedRows, ...base];
   }, [data?.rows, tab.addedRows]);
+
+  const columnIndexByName = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let index = 0; index < (data?.columns.length ?? 0); index += 1) {
+      const column = data?.columns[index];
+      if (column && !map.has(column.name)) map.set(column.name, index);
+    }
+    return map;
+  }, [data?.columns]);
 
   const totalRows = data?.totalRows ?? rows.length;
   const totalPages = Math.max(1, Math.ceil(totalRows / tab.pageSize));
@@ -126,52 +135,56 @@ export function TableDataView({ tab }: TableDataViewProps) {
     if (tab.addedRows.length > 0) {
       for (let index = 0; index < tab.addedRows.length; index += 1) meta[index] = { kind: "inserted" };
     }
-    if (data) {
-      for (let dataIndex = 0; dataIndex < data.rows.length; dataIndex += 1) {
-        const gridIndex = dataIndex + tab.addedRows.length;
-        const row = data.rows[dataIndex];
-        if (!row || !hasPrimaryKey) continue;
-        const key = primaryKeyColumns.map((column) => {
-          const columnIndex = data.columns.findIndex((item) => item.name === column);
-          return `${column}=${cellKey(row[columnIndex] ?? { kind: "null" })}`;
-        }).join("&");
-        const existing = tab.pendingEdits[`pk:${key}`];
-        if (existing?.kind === "delete") meta[gridIndex] = { kind: "deleted" };
-        else if (existing?.kind === "update") meta[gridIndex] = { kind: "updated" };
-      }
+    if (!data || !hasPrimaryKey) return meta;
+    const pkIndexes = primaryKeyColumns.map((column) => columnIndexByName.get(column) ?? -1);
+    if (pkIndexes.some((index) => index < 0)) return meta;
+    for (let dataIndex = 0; dataIndex < data.rows.length; dataIndex += 1) {
+      const row = data.rows[dataIndex];
+      if (!row) continue;
+      const key = pkIndexes
+        .map((columnIndex, i) => `${primaryKeyColumns[i]}=${cellKey(row[columnIndex] ?? { kind: "null" })}`)
+        .join("&");
+      const existing = tab.pendingEdits[`pk:${key}`];
+      const gridIndex = dataIndex + tab.addedRows.length;
+      if (existing?.kind === "delete") meta[gridIndex] = { kind: "deleted" };
+      else if (existing?.kind === "update") meta[gridIndex] = { kind: "updated" };
     }
     return meta;
-  }, [data, hasPrimaryKey, primaryKeyColumns, tab.addedRows.length, tab.pendingEdits]);
+  }, [columnIndexByName, data, hasPrimaryKey, primaryKeyColumns, tab.addedRows.length, tab.pendingEdits]);
 
   const updatedCells = useMemo(() => {
     const result = new Set<string>();
+    if (!data || primaryKeyColumns.length === 0) return result;
+    const pkIndexes = primaryKeyColumns.map((column) => columnIndexByName.get(column) ?? -1);
+    if (pkIndexes.some((index) => index < 0)) return result;
+    const rowIndexByKey = new Map<string, number>();
+    for (let dataIndex = 0; dataIndex < data.rows.length; dataIndex += 1) {
+      const row = data.rows[dataIndex];
+      if (!row) continue;
+      const key = pkIndexes
+        .map((columnIndex, i) => `${primaryKeyColumns[i]}=${cellKey(row[columnIndex] ?? { kind: "null" })}`)
+        .join("&");
+      rowIndexByKey.set(`pk:${key}`, dataIndex);
+    }
     for (const [key, edit] of Object.entries(tab.pendingEdits)) {
-      if (edit.kind !== "update" || !edit.changes || !data) continue;
-      const dataIndex = data.rows.findIndex((row) => {
-        const pkKey = primaryKeyColumns
-          .map((column) => {
-            const idx = data.columns.findIndex((item) => item.name === column);
-            return `${column}=${cellKey(row[idx] ?? { kind: "null" })}`;
-          })
-          .join("&");
-        return `pk:${pkKey}` === key;
-      });
-      if (dataIndex < 0) continue;
+      if (edit.kind !== "update" || !edit.changes) continue;
+      const dataIndex = rowIndexByKey.get(key);
+      if (dataIndex === undefined) continue;
       const gridIndex = dataIndex + tab.addedRows.length;
       for (const column of Object.keys(edit.changes)) {
-        const columnIndex = data.columns.findIndex((item) => item.name === column);
-        if (columnIndex >= 0) result.add(`${gridIndex}:${columnIndex}`);
+        const columnIndex = columnIndexByName.get(column);
+        if (columnIndex !== undefined) result.add(`${gridIndex}:${columnIndex}`);
       }
     }
     return result;
-  }, [data, primaryKeyColumns, tab.addedRows.length, tab.pendingEdits]);
+  }, [columnIndexByName, data, primaryKeyColumns, tab.addedRows.length, tab.pendingEdits]);
 
   const rowKeyFor = (row: CellValue[]): string => {
     if (!data) return "";
     const map = primaryKeyColumns
       .map((column) => {
-        const columnIndex = data.columns.findIndex((item) => item.name === column);
-        return `${column}=${cellKey(row[columnIndex] ?? { kind: "null" })}`;
+        const columnIndex = columnIndexByName.get(column) ?? -1;
+        return `${column}=${cellKey(columnIndex >= 0 ? row[columnIndex] ?? { kind: "null" } : { kind: "null" })}`;
       })
       .join("&");
     return `pk:${map}`;
@@ -181,8 +194,8 @@ export function TableDataView({ tab }: TableDataViewProps) {
     if (!data) return {};
     const result: Record<string, CellValue> = {};
     for (const column of primaryKeyColumns) {
-      const columnIndex = data.columns.findIndex((item) => item.name === column);
-      result[column] = row[columnIndex] ?? { kind: "null" };
+      const columnIndex = columnIndexByName.get(column) ?? -1;
+      result[column] = columnIndex >= 0 ? row[columnIndex] ?? { kind: "null" } : { kind: "null" };
     }
     return result;
   };
@@ -206,6 +219,10 @@ export function TableDataView({ tab }: TableDataViewProps) {
   };
 
   const handleCellEdit = (gridIndex: number, columnIndex: number, value: CellValue): void => {
+    if (connection?.readOnly) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读配置不允许修改表数据。" });
+      return;
+    }
     if (!data || !editable) return;
     const column = data.columns[columnIndex];
     if (!column) return;
@@ -235,11 +252,11 @@ export function TableDataView({ tab }: TableDataViewProps) {
   };
 
   const addRow = (): void => {
-    if (!data) return;
+    if (!data || connection?.readOnly) return;
     const row = data.columns.map(defaultCell);
     for (const pk of primaryKeyColumns) {
-      const index = data.columns.findIndex((column) => column.name === pk);
-      if (index >= 0 && !isAutoIncrementColumn(data.columns[index]!) && row[index]?.kind === "number") {
+      const index = columnIndexByName.get(pk) ?? -1;
+      if (index >= 0 && data.columns[index] && !isAutoIncrementColumn(data.columns[index]) && row[index]?.kind === "number") {
         row[index] = { kind: "text", value: "" };
       }
     }
@@ -248,7 +265,7 @@ export function TableDataView({ tab }: TableDataViewProps) {
   };
 
   const markDeleteSelected = (): void => {
-    if (!data || !hasPrimaryKey || selectedRow === null) return;
+    if (!data || !hasPrimaryKey || selectedRow === null || connection?.readOnly) return;
     if (selectedRow < tab.addedRows.length) {
       const nextAdded = tab.addedRows.filter((_row, index) => index !== selectedRow);
       updateTab<TableDataTab>(tab.id, { addedRows: nextAdded, dirty: Object.keys(tab.pendingEdits).length > 0 || nextAdded.length > 0 });
@@ -275,11 +292,7 @@ export function TableDataView({ tab }: TableDataViewProps) {
       data.columns.forEach((column, index) => {
         const cell = added[index] ?? { kind: "null" };
         if (cell.kind === "null" && isAutoIncrementColumn(column)) return;
-        if (cell.kind === "text" && cell.value === "" && column.nullable) {
-          values[column.name] = { kind: "null" };
-        } else {
-          values[column.name] = cell;
-        }
+        values[column.name] = cell;
       });
       mutations.push({ kind: "insert", values });
     }
@@ -296,6 +309,10 @@ export function TableDataView({ tab }: TableDataViewProps) {
   const mutationCount = tab.addedRows.length + Object.keys(tab.pendingEdits).length;
 
   const handlePreview = async (): Promise<void> => {
+    if (connection?.readOnly) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读配置不允许保存表数据修改。" });
+      return;
+    }
     if (!data || mutationCount === 0) {
       useAppStore.getState().pushToast({ kind: "info", title: "没有待保存的修改" });
       return;
@@ -416,6 +433,13 @@ export function TableDataView({ tab }: TableDataViewProps) {
           </Button>
         </div>
       </div>
+
+      {connection?.readOnly ? (
+        <div className="flex shrink-0 items-center gap-2 border-b border-warning/25 bg-warning/10 px-3 py-1.5 text-[11px] text-warning" data-testid="read-only-banner">
+          <ShieldAlert size={14} className="shrink-0" />
+          <span>当前连接配置为只读。新增、编辑、删除与保存修改均已禁用，后端会拒绝任何写入。</span>
+        </div>
+      ) : null}
 
       {!hasPrimaryKey && data ? (
         <div className="flex shrink-0 items-center gap-2 border-b border-warning/25 bg-warning/10 px-3 py-1.5 text-[11px] text-warning" data-testid="no-pk-banner">

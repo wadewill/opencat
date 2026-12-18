@@ -8,6 +8,7 @@ import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lin
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 import { ipc } from "../../api/client";
+import { isReadOnlySql } from "../../lib/sql";
 import { useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 
@@ -24,6 +25,7 @@ interface SqlEditorProps {
   connectionId: string;
   database: string | null;
   readOnly?: boolean;
+  active?: boolean;
 }
 
 const lightTheme = EditorView.theme(
@@ -67,7 +69,7 @@ const lightTheme = EditorView.theme(
 );
 
 export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor(
-  { value, onChange, onRunSelection, onRunAll, connectionId, database, readOnly = false },
+  { value, onChange, onRunSelection, onRunAll, connectionId, database, readOnly = false, active = true },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -77,6 +79,8 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   const themeCompartment = useRef(new Compartment());
   const callbacksRef = useRef({ onChange, onRunSelection, onRunAll });
   callbacksRef.current = { onChange, onRunSelection, onRunAll };
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
 
   const theme = useAppStore((state) => state.theme);
   const caches = useConnectionStore((state) => state.caches);
@@ -108,6 +112,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   }, [caches, columnsByTable, connectionId]);
 
   useEffect(() => {
+    if (!active) return;
     const cache = caches[connectionId];
     if (!cache) return;
     let cancelled = false;
@@ -139,7 +144,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     return () => {
       cancelled = true;
     };
-  }, [caches, columnsByTable, connectionId, database]);
+  }, [active, caches, columnsByTable, connectionId, database]);
 
   useEffect(() => {
     if (!hostRef.current) return;
@@ -149,13 +154,22 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
         run: (view) => {
           const { from, to } = view.state.selection.main;
           const selected = from === to ? null : view.state.sliceDoc(from, to);
+          const statement = selected ?? view.state.doc.toString();
+          if (readOnlyRef.current && !isReadOnlySql(statement)) {
+            useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读配置不允许执行写操作，但仍可浏览查询结果。" });
+            return true;
+          }
           callbacksRef.current.onRunSelection(selected);
           return true;
         },
       },
       {
         key: "Mod-Shift-Enter",
-        run: () => {
+        run: (view) => {
+          if (readOnlyRef.current && !isReadOnlySql(view.state.doc.toString())) {
+            useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读配置不允许执行写操作，但仍可浏览查询结果。" });
+            return true;
+          }
           callbacksRef.current.onRunAll();
           return true;
         },
@@ -180,7 +194,6 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
           themeCompartment.current.of(theme === "dark" ? oneDark : lightTheme),
           syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
           EditorView.lineWrapping,
-          EditorState.readOnly.of(readOnly),
           EditorView.contentAttributes.of({ "aria-label": "SQL 查询编辑器", spellcheck: "false" }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !syncingRef.current) {
@@ -197,7 +210,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, readOnly]);
+  }, [connectionId]);
 
   useEffect(() => {
     viewRef.current?.dispatch({

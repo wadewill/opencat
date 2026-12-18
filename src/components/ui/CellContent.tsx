@@ -1,14 +1,17 @@
 import { Braces } from "lucide-react";
+import { memo } from "react";
 
-import { cellText, cn, safeJsonPretty } from "../../lib/utils";
+import { binaryTypeLabel, cellText, cn, parseJsonCell } from "../../lib/utils";
 import type { CellValue } from "../../types/ipc";
 
 interface CellContentProps {
   value: CellValue;
   compact?: boolean;
+  columnType?: string;
+  isBinary?: boolean;
 }
 
-export function CellContent({ value, compact = false }: CellContentProps) {
+function CellContentComponent({ value, compact = false, columnType, isBinary }: CellContentProps) {
   switch (value.kind) {
     case "null":
       return (
@@ -49,8 +52,8 @@ export function CellContent({ value, compact = false }: CellContentProps) {
         </span>
       );
     case "json": {
-      const parsed = safeJsonPretty(value.value);
-      const preview = parsed.valid ? JSON.stringify(JSON.parse(value.value)) : value.value.replace(/\s+/g, " ");
+      const parsed = parseJsonCell(value.value);
+      const preview = parsed.compact;
       return (
         <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={value.value}>
           <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-accent/10 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-accent">
@@ -62,16 +65,23 @@ export function CellContent({ value, compact = false }: CellContentProps) {
       );
     }
     case "bytes":
-      return (
-        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={value.hex}>
-          <span className="inline-flex shrink-0 items-center rounded bg-warning/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-warning">
-            BLOB ({value.byteLen} B)
+      {
+        const label = binaryTypeLabel(columnType, isBinary);
+        const isFallback = !isBinary && !/blob|binary|bit|geometry/i.test(columnType ?? "");
+        return (
+          <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={value.hex}>
+            <span className="inline-flex shrink-0 items-center rounded bg-warning/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-warning">
+              {label} ({value.byteLen} B)
+            </span>
+            {isFallback ? <span className="shrink-0 rounded bg-danger/10 px-1 text-[9px] text-danger">无效 UTF-8</span> : null}
+            <span className="truncate font-mono text-[11px] uppercase text-muted">{value.preview}</span>
           </span>
-          <span className="truncate font-mono text-[11px] uppercase text-muted">{value.preview}</span>
-        </span>
-      );
+        );
+      }
   }
 }
+
+export const CellContent = memo(CellContentComponent);
 
 export function CellTitle({ value }: { value: CellValue }) {
   return cellText(value);

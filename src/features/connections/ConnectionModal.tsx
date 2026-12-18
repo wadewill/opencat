@@ -1,5 +1,5 @@
 import { CheckCircle2, Eye, EyeOff, Loader2, PlugZap, ShieldAlert, XCircle } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ipc } from "../../api/client";
 import { Button } from "../../components/ui/Button";
@@ -133,6 +133,7 @@ export function ConnectionModal({
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const configRequestSerial = useRef(0);
 
   const title = useMemo(() => {
     if (mode === "edit") return "编辑连接";
@@ -141,6 +142,8 @@ export function ConnectionModal({
   }, [mode]);
 
   useEffect(() => {
+    const serial = ++configRequestSerial.current;
+    setLoadingConfig(false);
     if (!open) {
       setTestResult(null);
       setTestError(null);
@@ -169,12 +172,11 @@ export function ConnectionModal({
       });
       return;
     }
-    let cancelled = false;
     setLoadingConfig(true);
     ipc
       .getConnection({ connectionId: connection.id })
       .then((config) => {
-        if (cancelled) return;
+        if (serial !== configRequestSerial.current) return;
         const meta = loadMeta()[connection.id];
         setForm({
           name: config.name,
@@ -192,15 +194,12 @@ export function ConnectionModal({
         });
       })
       .catch((error: unknown) => {
-        if (cancelled) return;
+        if (serial !== configRequestSerial.current) return;
         reportIpcError(error, "读取连接配置失败");
       })
       .finally(() => {
-        if (!cancelled) setLoadingConfig(false);
+        if (serial === configRequestSerial.current) setLoadingConfig(false);
       });
-    return () => {
-      cancelled = true;
-    };
   }, [connection, mode, open]);
 
   const update = <K extends keyof FormState>(key: K, value: FormState[K]): void => {

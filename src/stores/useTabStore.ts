@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-import type { QueryResultSet, SortSpec } from "../types/ipc";
+import type { AlterTableOp, QueryResultSet, SortSpec } from "../types/ipc";
 
 export type TabType = "table-data" | "table-structure" | "query";
 
@@ -43,6 +43,10 @@ export interface TableStructureTab extends BaseTab {
   type: "table-structure";
   table: string;
   activeSubTab: "columns" | "indexes" | "foreignKeys" | "ddl";
+  dirty: boolean;
+  pendingOpCount: number;
+  pendingOps: AlterTableOp[];
+  commentDraft: string | null;
 }
 
 export interface QueryTab extends BaseTab {
@@ -97,10 +101,17 @@ interface TabState {
   closeTabsForConnection: (connectionId: string) => void;
   markTableDirty: (tabId: string) => void;
   resetTableEdits: (tabId: string) => void;
+  markStructureDirty: (tabId: string, dirty: boolean, pendingOpCount?: number) => void;
+  closeTabsForDatabase: (connectionId: string, database: string) => void;
   nextQueryId: () => string;
 }
 
 let queryCounter = 0;
+
+export function isTabDirty(tab: WorkspaceTab): boolean {
+  if (tab.type === "query" || tab.type === "table-data" || tab.type === "table-structure") return tab.dirty;
+  return false;
+}
 
 function newId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -158,6 +169,10 @@ export const useTabStore = create<TabState>((set, get) => ({
       database,
       table,
       activeSubTab: "columns",
+      dirty: false,
+      pendingOpCount: 0,
+      pendingOps: [],
+      commentDraft: null,
     };
     set((state) => ({ tabs: [...state.tabs, tab], activeTabId: id }));
     return id;
@@ -211,7 +226,7 @@ export const useTabStore = create<TabState>((set, get) => ({
   requestCloseTab: (id) => {
     const tab = get().tabs.find((item) => item.id === id);
     if (!tab) return;
-    const dirty = tab.type === "query" ? tab.dirty : tab.type === "table-data" ? tab.dirty : false;
+    const dirty = isTabDirty(tab);
     if (dirty) {
       set({ pendingCloseTabId: id });
     } else {
@@ -226,9 +241,7 @@ export const useTabStore = create<TabState>((set, get) => ({
   },
   requestCloseOthers: (keepId) => {
     const others = get().tabs.filter((tab) => tab.id !== keepId);
-    const hasDirty = others.some((tab) =>
-      tab.type === "query" ? tab.dirty : tab.type === "table-data" ? tab.dirty : false,
-    );
+    const hasDirty = others.some(isTabDirty);
     if (hasDirty) set({ pendingCloseOthersId: keepId });
     else get().closeOtherTabs(keepId);
   },
@@ -240,6 +253,18 @@ export const useTabStore = create<TabState>((set, get) => ({
     set({
       tabs: remaining,
       activeTabId: activeExists ? get().activeTabId : (remaining[remaining.length - 1]?.id ?? null),
+      pendingCloseTabId: null,
+      pendingCloseOthersId: null,
+    });
+  },
+  closeTabsForDatabase: (connectionId, database) => {
+    const remaining = get().tabs.filter((tab) => !(tab.connectionId === connectionId && tab.database === database));
+    const activeExists = remaining.some((tab) => tab.id === get().activeTabId);
+    set({
+      tabs: remaining,
+      activeTabId: activeExists ? get().activeTabId : (remaining[remaining.length - 1]?.id ?? null),
+      pendingCloseTabId: null,
+      pendingCloseOthersId: null,
     });
   },
   markTableDirty: (tabId) =>
@@ -252,6 +277,12 @@ export const useTabStore = create<TabState>((set, get) => ({
         tab.id === tabId && tab.type === "table-data"
           ? { ...tab, dirty: false, pendingEdits: {}, insertedRows: [], addedRows: [] }
           : tab,
+      ),
+    })),
+  markStructureDirty: (tabId, dirty, pendingOpCount = 0) =>
+    set((state) => ({
+      tabs: state.tabs.map((tab) =>
+        tab.id === tabId && tab.type === "table-structure" ? { ...tab, dirty, pendingOpCount } : tab,
       ),
     })),
   nextQueryId: () => newId("q"),

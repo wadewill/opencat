@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize, Serializer};
 pub enum ErrorCode {
     NotImplemented,
     InvalidInput,
+    ReadOnly,
     ConnectionFailed,
     QueryFailed,
     QueryCancelled,
@@ -21,6 +22,7 @@ impl ErrorCode {
         match self {
             Self::NotImplemented => "NOT_IMPLEMENTED",
             Self::InvalidInput => "INVALID_INPUT",
+            Self::ReadOnly => "READ_ONLY",
             Self::ConnectionFailed => "CONNECTION_FAILED",
             Self::QueryFailed => "QUERY_FAILED",
             Self::QueryCancelled => "QUERY_CANCELLED",
@@ -42,6 +44,7 @@ impl fmt::Display for ErrorCode {
 pub enum AppError {
     NotImplemented(String),
     InvalidInput(String),
+    ReadOnly(String),
     ConnectionFailed {
         message: String,
         mysql_errno: Option<u32>,
@@ -92,6 +95,10 @@ impl AppError {
         Self::InvalidInput(message.into())
     }
 
+    pub fn read_only(message: impl Into<String>) -> Self {
+        Self::ReadOnly(message.into())
+    }
+
     pub fn connection_failed(
         message: impl Into<String>,
         mysql_errno: Option<u32>,
@@ -140,6 +147,7 @@ impl AppError {
         match self {
             Self::NotImplemented(_) => ErrorCode::NotImplemented,
             Self::InvalidInput(_) => ErrorCode::InvalidInput,
+            Self::ReadOnly(_) => ErrorCode::ReadOnly,
             Self::ConnectionFailed { .. } => ErrorCode::ConnectionFailed,
             Self::QueryFailed { .. } => ErrorCode::QueryFailed,
             Self::QueryCancelled(_) => ErrorCode::QueryCancelled,
@@ -154,6 +162,7 @@ impl AppError {
         match self {
             Self::NotImplemented(message)
             | Self::InvalidInput(message)
+            | Self::ReadOnly(message)
             | Self::QueryCancelled(message)
             | Self::NotFound(message)
             | Self::StorageFailed(message)
@@ -214,6 +223,7 @@ impl<'de> serde::Deserialize<'de> for AppError {
         Ok(match wire.code {
             ErrorCode::NotImplemented => Self::NotImplemented(wire.message),
             ErrorCode::InvalidInput => Self::InvalidInput(wire.message),
+            ErrorCode::ReadOnly => Self::ReadOnly(wire.message),
             ErrorCode::ConnectionFailed => Self::ConnectionFailed {
                 message: wire.message,
                 mysql_errno: wire.mysql_errno,

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { resetIpcTransport, setMockIpcHandler } from "../../api/client";
@@ -85,10 +85,149 @@ describe("ObjectExplorer", () => {
     dropSpy.mockRestore();
   });
 
+  it("disables create/drop/design actions for read-only profiles and explains why", async () => {
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.contextMenu(screen.getByTestId("connection-row-conn-staging"), { clientX: 80, clientY: 90 });
+    expect(screen.getByRole("menuitem", { name: /新建数据库/ })).toBeDisabled();
+    fireEvent.pointerDown(document.body);
+    fireEvent.click(screen.getByLabelText("展开 只读示例 A"));
+    await screen.findByTestId("database-row-analytics");
+    fireEvent.contextMenu(screen.getByTestId("database-row-analytics"), { clientX: 80, clientY: 90 });
+    expect(screen.getByRole("menuitem", { name: /删除数据库/ })).toBeDisabled();
+    expect(screen.getByRole("menuitem", { name: /新建表/ })).toBeDisabled();
+  });
+
   it("starts a query from the connection context menu", async () => {
     render(<ObjectExplorer onCreateTable={() => undefined} />);
     fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
     fireEvent.click(screen.getByRole("menuitem", { name: /新建查询/ }));
     expect(useTabStore.getState().tabs[0]?.type).toBe("query");
+  });
+
+  it("supports keyboard roving, Escape close, and Enter activation in the context menu", async () => {
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
+    const menu = screen.getByTestId("context-menu");
+    await waitFor(() => expect(document.activeElement).toBe(within(menu).getAllByRole("menuitem")[0]));
+
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(within(menu).getAllByRole("menuitem")[1]);
+    fireEvent.keyDown(window, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(within(menu).getAllByRole("menuitem")[0]);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("context-menu")).not.toBeInTheDocument();
+
+    fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
+    const reopened = screen.getByTestId("context-menu");
+    await waitFor(() => expect(document.activeElement).toBe(within(reopened).getAllByRole("menuitem")[0]));
+    const items = within(reopened).getAllByRole("menuitem");
+    const queryIndex = items.findIndex((item) => item.textContent?.includes("新建查询"));
+    for (let index = 0; index < queryIndex; index += 1) {
+      fireEvent.keyDown(window, { key: "ArrowDown" });
+    }
+    const target = document.activeElement as HTMLElement;
+    expect(target.textContent).toContain("新建查询");
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(useTabStore.getState().tabs[0]?.type).toBe("query");
+  });
+});
+
+describe("ObjectExplorer request sequencing and state cleanup", () => {
+  it("discards stale database list responses and ignores connect results after disconnect", async () => {
+    const { ipc } = await import("../../api/client");
+    const originalList = ipc.listDatabases.bind(ipc);
+    let resolveFirst: ((value: Awaited<ReturnType<typeof ipc.listDatabases>>) => void) | null = null;
+    const firstPromise = new Promise<Awaited<ReturnType<typeof ipc.listDatabases>>>((resolve) => {
+      resolveFirst = resolve;
+    });
+    let listCalls = 0;
+    const listSpy = vi.spyOn(ipc, "listDatabases").mockImplementation((request) => {
+      listCalls += 1;
+      if (listCalls === 1) return firstPromise;
+      return originalList(request);
+    });
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    // Trigger two refreshes of the same connection.
+    fireEvent.click(screen.getByLabelText("展开 本地开发 MySQL"));
+    await waitFor(() => expect(listCalls).toBe(1));
+    fireEvent.click(screen.getByLabelText("展开 本地开发 MySQL"));
+    // First request resolves late with stale data: it must be ignored.
+    (resolveFirst as ((value: Awaited<ReturnType<typeof ipc.listDatabases>>) => void) | null)?.([{ name: "stale_db", charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", tableCount: 1 }]);
+    await waitFor(() => expect(useConnectionStore.getState().caches["conn-local"]?.databases?.some((db) => db.name === "stale_db")).not.toBe(true));
+    listSpy.mockRestore();
+
+    // A superseded connect resolution must not overwrite a newer request.
+    const originalDisconnect = ipc.disconnectConnection.bind(ipc);
+    useConnectionStore.setState({ statuses: { "conn-local": "disconnected" }, expandedNodes: {}, caches: {}, selectedDatabase: {} });
+    const connectResolvers: Array<(value: Awaited<ReturnType<typeof ipc.connectConnection>>) => void> = [];
+    const connectPromise = new Promise<Awaited<ReturnType<typeof ipc.connectConnection>>>((resolve) => {
+      connectResolvers.push(resolve);
+    });
+    const connectSpy = vi.spyOn(ipc, "connectConnection").mockReturnValue(connectPromise);
+    const disconnectSpy = vi.spyOn(ipc, "disconnectConnection").mockResolvedValue(null);
+    fireEvent.click(screen.getByLabelText("展开 本地开发 MySQL"));
+    await waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1));
+    useConnectionStore.getState().setStatus("conn-local", "connected");
+    fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
+    const disconnectItem = screen.getByRole("menuitem", { name: /断开/ });
+    fireEvent.click(disconnectItem);
+    await waitFor(() => expect(disconnectSpy).toHaveBeenCalledTimes(1));
+    for (const resolve of connectResolvers) resolve("connected");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(useConnectionStore.getState().statuses["conn-local"]).not.toBe("connected");
+    connectSpy.mockRestore();
+    disconnectSpy.mockRestore();
+    void originalDisconnect;
+  });
+
+  it("clears connection state, caches, selection, and tabs after deleting a connection", async () => {
+    useConnectionStore.setState({
+      connections: await import("../../api/client").then(({ ipc }) => ipc.listConnections()),
+      statuses: { "conn-local": "connected" },
+      expandedNodes: { "conn:conn-local": true },
+      caches: { "conn-local": { databases: [{ name: "opencat_demo", charset: "utf8mb4", collation: "utf8mb4_0900_ai_ci", tableCount: 1 }], tables: {}, views: {}, routines: {} } },
+      filterQuery: "",
+      selectedConnectionId: "conn-local",
+      selectedDatabase: { "conn-local": "opencat_demo" },
+    });
+    const tabId = useTabStore.getState().openTableData({ connectionId: "conn-local", database: "opencat_demo", table: "users" });
+    expect(useTabStore.getState().tabs.map((tab) => tab.id)).toContain(tabId);
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /删除连接/ }));
+    await waitFor(() => expect(useConnectionStore.getState().connections.some((item) => item.id === "conn-local")).toBe(false));
+    const state = useConnectionStore.getState();
+    expect(state.caches["conn-local"]).toBeUndefined();
+    expect(state.expandedNodes["conn:conn-local"]).toBeUndefined();
+    expect(state.selectedDatabase["conn-local"]).toBeUndefined();
+    expect(state.statuses["conn-local"]).toBeUndefined();
+    expect(useTabStore.getState().tabs.some((tab) => tab.connectionId === "conn-local")).toBe(false);
+  });
+
+  it("closes tabs, clears selected database, and reloads databases after dropping a database", async () => {
+    useConnectionStore.setState({
+      connections: await import("../../api/client").then(({ ipc }) => ipc.listConnections()),
+      statuses: { "conn-local": "connected" },
+      expandedNodes: { "conn:conn-local": true, "db:conn-local:opencat_demo": true },
+      caches: {},
+      filterQuery: "",
+      selectedConnectionId: "conn-local",
+      selectedDatabase: { "conn-local": "opencat_demo" },
+    });
+    const tabId = useTabStore.getState().openTableData({ connectionId: "conn-local", database: "opencat_demo", table: "users" });
+    expect(useTabStore.getState().tabs.map((tab) => tab.id)).toContain(tabId);
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /刷新/ }));
+    await screen.findByTestId("database-row-opencat_demo");
+    fireEvent.contextMenu(screen.getByTestId("database-row-opencat_demo"), { clientX: 80, clientY: 90 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /删除数据库/ }));
+    const input = await screen.findByLabelText("确认对象名称");
+    fireEvent.change(input, { target: { value: "opencat_demo" } });
+    fireEvent.click(screen.getByRole("button", { name: "永久删除" }));
+    await waitFor(() => expect(useTabStore.getState().tabs.some((tab) => tab.id === tabId)).toBe(false));
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("database-row-opencat_demo")).not.toBeInTheDocument());
   });
 });

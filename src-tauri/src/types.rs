@@ -510,13 +510,35 @@ pub enum ExportFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ExportSource {
+    Query {
+        sql: String,
+    },
+    ResultSet {
+        columns: Vec<String>,
+        rows: Vec<Vec<CellValue>>,
+        truncated: bool,
+        statement: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
     pub connection_id: String,
+    pub query_id: Option<String>,
     pub schema: Option<String>,
-    pub sql: String,
+    pub sql: Option<String>,
+    pub source: Option<ExportSource>,
     pub format: ExportFormat,
+    pub table_name: Option<String>,
     pub destination_path: Option<String>,
+    pub overwrite: Option<bool>,
     pub include_headers: bool,
     pub null_as: Option<String>,
     pub max_rows: Option<u64>,

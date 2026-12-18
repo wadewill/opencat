@@ -1,12 +1,8 @@
 import { Columns3, Copy, FileCode2, Table2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
-import { useTabStore, type WorkspaceTab } from "../../stores/useTabStore";
-
-const MIN_WIDTH = 118;
-const MAX_WIDTH = 210;
-const ARROW_SPACE = 32;
+import { isTabDirty, useTabStore, type WorkspaceTab } from "../../stores/useTabStore";
 
 function tabIcon(tab: WorkspaceTab) {
   if (tab.type === "table-data") return <Table2 size={13} />;
@@ -20,66 +16,167 @@ export function TabStrip() {
   const setActiveTab = useTabStore((state) => state.setActiveTab);
   const requestCloseTab = useTabStore((state) => state.requestCloseTab);
   const requestCloseOthers = useTabStore((state) => state.requestCloseOthers);
-  const [offset, setOffset] = useState(0);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const tabElementRefs = useRef(new Map<string, HTMLDivElement>());
+  const [overflowing, setOverflowing] = useState(false);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; tabId: string; title: string } | null>(null);
+
+  const syncOverflow = useCallback(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const maxScroll = track.scrollWidth - track.clientWidth;
+    setOverflowing(maxScroll > 1);
+    setCanScrollLeft(track.scrollLeft > 1);
+    setCanScrollRight(track.scrollLeft < maxScroll - 1);
+  }, []);
+
+  useLayoutEffect(() => {
+    syncOverflow();
+    const track = trackRef.current;
+    if (!track || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncOverflow());
+    observer.observe(track);
+    for (const element of tabElementRefs.current.values()) observer.observe(element);
+    return () => observer.disconnect();
+  }, [syncOverflow, tabs.length]);
+
+  useEffect(() => {
+    syncOverflow();
+  }, [activeTabId, syncOverflow, tabs]);
+
+  useEffect(() => {
+    if (!activeTabId) return;
+    const element = tabElementRefs.current.get(activeTabId);
+    if (!element) return;
+    element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    const timer = window.setTimeout(syncOverflow, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeTabId, syncOverflow]);
+
+  const scrollBy = (direction: -1 | 1): void => {
+    const track = trackRef.current;
+    if (!track) return;
+    const distance = Math.max(120, Math.floor(track.clientWidth * 0.7));
+    track.scrollBy({ left: direction * distance, behavior: "smooth" });
+  };
 
   useEffect(() => {
     if (!contextMenu) return;
     const close = (): void => setContextMenu(null);
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        close();
+        return;
+      }
+      const menu = menuRef.current;
+      if (!menu) return;
+      if (event.key === "Enter" || event.key === " ") {
+        const active = document.activeElement as HTMLButtonElement | null;
+        if (active && active.getAttribute("role") === "menuitem" && !active.disabled) {
+          event.preventDefault();
+          active.click();
+        }
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'));
+      if (items.length === 0) return;
+      event.preventDefault();
+      const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIndex = activeIndex;
+      if (event.key === "ArrowDown") nextIndex = (activeIndex + 1 + items.length) % items.length;
+      else if (event.key === "ArrowUp") nextIndex = (activeIndex - 1 + items.length) % items.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else nextIndex = items.length - 1;
+      items[nextIndex]?.focus();
+    };
     window.addEventListener("pointerdown", close);
-    window.addEventListener("keydown", close);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", close);
     return () => {
       window.removeEventListener("pointerdown", close);
-      window.removeEventListener("keydown", close);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", close);
     };
+  }, [contextMenu]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const frame = window.requestAnimationFrame(() => {
+      const menu = menuRef.current;
+      if (!menu) return;
+      const rect = menu.getBoundingClientRect();
+      setContextMenu((current) => {
+        if (!current) return null;
+        const x = Math.max(8, Math.min(current.x, window.innerWidth - rect.width - 8));
+        const y = Math.max(8, Math.min(current.y, window.innerHeight - rect.height - 8));
+        return x === current.x && y === current.y ? current : { ...current, x, y };
+      });
+      menu.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [contextMenu]);
 
   if (tabs.length === 0) return null;
 
-  const visibleCount = Math.max(1, Math.floor(((typeof window !== "undefined" ? window.innerWidth : 1280) - 320 - ARROW_SPACE) / MIN_WIDTH));
-  const canScroll = tabs.length > 5;
-  const maxOffset = Math.max(0, tabs.length - visibleCount);
-  const clampedOffset = Math.min(offset, maxOffset);
-  const visibleTabs = canScroll ? tabs.slice(clampedOffset, clampedOffset + visibleCount) : tabs;
-  const hasPrev = clampedOffset > 0;
-  const hasNext = clampedOffset < maxOffset;
-
   return (
     <div className="flex h-9 shrink-0 items-end border-b border-line bg-app/70" data-testid="tab-strip">
-      {canScroll ? (
+      {overflowing ? (
         <button
           type="button"
           aria-label="向左滚动标签"
-          disabled={!hasPrev}
-          onClick={() => setOffset((value) => Math.max(0, value - 1))}
-          className="flex h-full w-7 shrink-0 items-center justify-center text-muted hover:bg-raised disabled:opacity-30"
+          disabled={!canScrollLeft}
+          onClick={() => scrollBy(-1)}
+          className="flex h-full w-6 shrink-0 items-center justify-center text-muted hover:bg-raised disabled:opacity-30"
         >
           ‹
         </button>
       ) : null}
-      <div className="flex min-w-0 flex-1 items-end gap-0.5 overflow-hidden px-1">
-        {visibleTabs.map((tab) => {
+      <div
+        ref={trackRef}
+        role="tablist"
+        aria-label="工作区标签页"
+        onScroll={syncOverflow}
+        className="flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto overflow-y-hidden px-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        {tabs.map((tab) => {
           const active = tab.id === activeTabId;
-          const dirty = tab.type === "query" ? tab.dirty : tab.type === "table-data" ? tab.dirty : false;
+          const dirty = isTabDirty(tab);
           return (
             <div
               key={tab.id}
+              ref={(element) => {
+                if (element) tabElementRefs.current.set(tab.id, element);
+                else tabElementRefs.current.delete(tab.id);
+              }}
               role="tab"
               aria-selected={active}
+              tabIndex={active ? 0 : -1}
               data-testid={`tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setActiveTab(tab.id);
+                }
+              }}
               onAuxClick={(event) => {
                 if (event.button === 1) requestCloseTab(tab.id);
               }}
               onContextMenu={(event) => {
                 event.preventDefault();
-                const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 200));
-                const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 128));
-                setContextMenu({ x, y, tabId: tab.id, title: tab.title });
+                setContextMenu({
+                  x: event.clientX,
+                  y: event.clientY,
+                  tabId: tab.id,
+                  title: tab.title,
+                });
               }}
-              style={{ minWidth: `${MIN_WIDTH}px`, maxWidth: `${MAX_WIDTH}px` }}
               className={cn(
-                "group relative flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-t-md border border-b-0 px-2.5 text-[11px] transition-colors",
+                "group relative flex h-8 min-w-[112px] max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md border border-b-0 px-2.5 text-[11px] transition-colors",
                 active
                   ? "border-line bg-surface text-ink shadow-[0_-1px_2px_rgb(15_23_42/0.03)]"
                   : "border-transparent bg-transparent text-muted hover:bg-raised/70 hover:text-ink",
@@ -88,7 +185,7 @@ export function TabStrip() {
             >
               <span className={cn("shrink-0", active ? "text-accent" : "text-muted/70")}>{tabIcon(tab)}</span>
               <span className="min-w-0 flex-1 truncate">{tab.title}</span>
-              {dirty ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" title="有未保存修改" /> : null}
+              {dirty ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" data-testid={`tab-dirty-${tab.id}`} title="有未保存修改" /> : null}
               <button
                 type="button"
                 aria-label={`关闭 ${tab.title}`}
@@ -108,19 +205,20 @@ export function TabStrip() {
           );
         })}
       </div>
-      {canScroll ? (
+      {overflowing ? (
         <button
           type="button"
           aria-label="向右滚动标签"
-          disabled={!hasNext}
-          onClick={() => setOffset((value) => Math.min(maxOffset, value + 1))}
-          className="flex h-full w-7 shrink-0 items-center justify-center text-muted hover:bg-raised disabled:opacity-30"
+          disabled={!canScrollRight}
+          onClick={() => scrollBy(1)}
+          className="flex h-full w-6 shrink-0 items-center justify-center text-muted hover:bg-raised disabled:opacity-30"
         >
           ›
         </button>
       ) : null}
       {contextMenu ? (
         <div
+          ref={menuRef}
           role="menu"
           data-testid="tab-context-menu"
           style={{ left: contextMenu.x, top: contextMenu.y, width: 184 }}
@@ -156,7 +254,7 @@ export function TabStrip() {
             role="menuitem"
             onClick={() => {
               setContextMenu(null);
-              if (contextMenu) requestCloseOthers(contextMenu.tabId);
+              requestCloseOthers(contextMenu.tabId);
             }}
             className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs text-muted hover:bg-raised"
           >

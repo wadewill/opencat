@@ -387,48 +387,68 @@ pub fn encode_cell(cell: &CellValue) -> AppResult<Value> {
 }
 
 fn escape_sql_string(value: &str) -> String {
+    if value.contains('\0') {
+        let bytes = value.as_bytes();
+        let mut output = String::with_capacity(bytes.len() * 2 + 3);
+        output.push_str("CONVERT(0x");
+        for byte in bytes {
+            output.push_str(&format!("{byte:02x}"));
+        }
+        output.push_str(" USING utf8mb4)");
+        return output;
+    }
     let mut output = String::with_capacity(value.len() + 2);
     output.push('\'');
     for character in value.chars() {
-        match character {
-            '\0' => output.push_str("\\0"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\\' => output.push_str("\\\\"),
-            '\'' => output.push_str("\\'"),
-            '\u{1a}' => output.push_str("\\Z"),
-            other => output.push(other),
+        if character == '\'' {
+            output.push_str("''");
+        } else if character == '\\' {
+            // With the pinned NO_BACKSLASH_ESCAPES session mode a backslash is
+            // an ordinary character. Keep it literal so quotes/backslashes
+            // round-trip identically in DDL previews and SQL exports.
+            output.push('\\');
+        } else {
+            output.push(character);
         }
     }
     output.push('\'');
     output
 }
 
-/// Formats a cell as a safe SQL literal for previews and SQL exports.
-pub fn format_sql_literal(cell: &CellValue) -> String {
+/// Formats a cell as a safe SQL literal for previews and SQL exports. Returns
+/// a structured error instead of silently rendering invalid payloads as NULL or
+/// an empty binary literal.
+pub fn try_format_sql_literal(cell: &CellValue) -> AppResult<String> {
     match cell {
-        CellValue::Null => "NULL".to_string(),
-        CellValue::Text { value } | CellValue::Json { value } => escape_sql_string(value),
+        CellValue::Null => Ok("NULL".to_string()),
+        CellValue::Text { value } | CellValue::Json { value } => Ok(escape_sql_string(value)),
         CellValue::Number { value } => {
             let trimmed = value.trim();
             if trimmed.is_empty() || !is_valid_numeric_literal(trimmed) {
-                "NULL".to_string()
+                Err(AppError::invalid_input(
+                    "Numeric cell value contains invalid characters",
+                ))
             } else {
-                trimmed.to_string()
+                Ok(trimmed.to_string())
             }
         }
         CellValue::Bool { value } => {
             if *value {
-                "1".to_string()
+                Ok("1".to_string())
             } else {
-                "0".to_string()
+                Ok("0".to_string())
             }
         }
         CellValue::Bytes { hex, .. } => match parse_bytes_hex(hex) {
-            Ok(bytes) => format!("0x{}", hex_encode_lower(&bytes)),
-            Err(_) => "X''".to_string(),
+            Ok(bytes) => Ok(format!("0x{}", hex_encode_lower(&bytes))),
+            Err(error) => Err(error),
         },
     }
+}
+
+/// Formats a cell as a safe SQL literal for previews and SQL exports.
+pub fn format_sql_literal(cell: &CellValue) -> String {
+    try_format_sql_literal(cell).unwrap_or_else(|_| "NULL".to_string())
 }
 
 /// Validates and backtick-quotes a MySQL identifier.
@@ -842,7 +862,7 @@ mod tests {
         let text = CellValue::Text {
             value: "O'Reilly 中文 🚀".to_string(),
         };
-        assert_eq!(format_sql_literal(&text), "'O\\'Reilly 中文 🚀'");
+        assert_eq!(format_sql_literal(&text), "'O''Reilly 中文 🚀'");
         assert_eq!(format_sql_literal(&CellValue::Null), "NULL");
         assert_eq!(format_sql_literal(&CellValue::Bool { value: true }), "1");
         assert_eq!(
@@ -852,6 +872,40 @@ mod tests {
             ),
             text
         );
+    }
+
+    #[test]
+    fn escape_sql_string_is_safe_for_quotes_backslashes_newlines_nul_and_literal_null() {
+        // With NO_BACKSLASH_ESCAPES pinned, double quotes are the only string
+        // escape and backslashes remain literal.
+        let tricky = CellValue::Text {
+            value: "O'Reilly \\ C:\\temp\nline".to_string(),
+        };
+        assert_eq!(
+            try_format_sql_literal(&tricky).expect("literal"),
+            "'O''Reilly \\ C:\\temp\nline'"
+        );
+        let literal_null = CellValue::Text {
+            value: "NULL".to_string(),
+        };
+        assert_eq!(
+            try_format_sql_literal(&literal_null).expect("literal"),
+            "'NULL'",
+            "the text NULL must never collapse into SQL NULL"
+        );
+        let with_nul = CellValue::Text {
+            value: "a\0b".to_string(),
+        };
+        assert_eq!(
+            try_format_sql_literal(&with_nul).expect("nul literal"),
+            "CONVERT(0x610062 USING utf8mb4)"
+        );
+        let bad_hex = CellValue::Bytes {
+            hex: "abc".to_string(),
+            byte_len: 1,
+            preview: "AB".to_string(),
+        };
+        assert!(try_format_sql_literal(&bad_hex).is_err());
     }
 
     #[test]

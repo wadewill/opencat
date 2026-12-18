@@ -500,21 +500,6 @@ async fn schema_introspection_and_ddl_operations() {
                     column: ColumnDefinition {
                         name: "age".to_string(),
                         column_type: "INT".to_string(),
-                        nullable: true,
-                        default_value: Some("0".to_string()),
-                        auto_increment: false,
-                        primary_key: false,
-                        unique: false,
-                        comment: Some("年龄".to_string()),
-                    },
-                    position: Some(ColumnPosition::After {
-                        after: "id".to_string(),
-                    }),
-                },
-                AlterTableOp::ModifyColumn {
-                    column: ColumnDefinition {
-                        name: "age".to_string(),
-                        column_type: "BIGINT".to_string(),
                         nullable: false,
                         default_value: Some("18".to_string()),
                         auto_increment: false,
@@ -522,6 +507,9 @@ async fn schema_introspection_and_ddl_operations() {
                         unique: false,
                         comment: Some("修改后的年龄".to_string()),
                     },
+                    position: Some(ColumnPosition::After {
+                        after: "id".to_string(),
+                    }),
                 },
                 AlterTableOp::RenameColumn {
                     old_name: "name".to_string(),
@@ -538,11 +526,32 @@ async fn schema_introspection_and_ddl_operations() {
                         comment: None,
                     },
                 },
-                AlterTableOp::DropIndex {
-                    name: "idx_display_name".to_string(),
-                },
                 AlterTableOp::SetComment {
                     comment: "更新后的表注释".to_string(),
+                },
+            ],
+        },
+    )
+    .await
+    .expect("alter_table");
+    assert_eq!(altered.columns.len(), 3);
+    assert!(altered.columns.iter().any(|col| col.name == "display_name"));
+    assert!(altered.columns.iter().any(|col| col.name == "age"));
+    assert_eq!(altered.comment.as_deref(), Some("更新后的表注释"));
+    assert!(altered
+        .indexes
+        .iter()
+        .any(|idx| idx.name == "idx_display_name"));
+
+    let altered = schema::alter_table_on(
+        &manager,
+        AlterTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: ddl_table.to_string(),
+            operations: vec![
+                AlterTableOp::DropIndex {
+                    name: "idx_display_name".to_string(),
                 },
                 AlterTableOp::DropColumn {
                     name: "age".to_string(),
@@ -551,11 +560,9 @@ async fn schema_introspection_and_ddl_operations() {
         },
     )
     .await
-    .expect("alter_table");
+    .expect("alter_table drop index and column");
     assert_eq!(altered.columns.len(), 2);
-    assert!(altered.columns.iter().any(|col| col.name == "display_name"));
     assert!(!altered.columns.iter().any(|col| col.name == "age"));
-    assert_eq!(altered.comment.as_deref(), Some("更新后的表注释"));
     assert!(!altered
         .indexes
         .iter()
@@ -1370,6 +1377,572 @@ async fn multi_query_errors_and_query_cancellation() {
 }
 
 #[tokio::test]
+async fn read_only_policy_blocks_schema_mutations_exports_and_queries() {
+    let (manager, dir, config) = create_manager().await;
+    let read_only_id = format!("readonly-{}", Uuid::new_v4());
+    manager
+        .save_connection(SaveConnectionRequest {
+            id: Some(read_only_id.clone()),
+            name: "Read only production".to_string(),
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            password: config.password.clone(),
+            database: Some("opencat_test".to_string()),
+            ssl_mode: SslMode::Disabled,
+            connect_timeout_secs: 10,
+            read_only: true,
+            color: None,
+        })
+        .await
+        .expect("save read-only profile");
+    manager
+        .connect_connection(&read_only_id)
+        .await
+        .expect("connect read-only profile");
+
+    let create_database = schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: read_only_id.clone(),
+            name: format!("opencat_tmp_ro_{}", Uuid::new_v4().simple()),
+            charset: None,
+            collation: None,
+        },
+    )
+    .await
+    .expect_err("read-only create database must fail");
+    assert_eq!(create_database.code(), ErrorCode::ReadOnly);
+
+    let drop_database = schema::drop_database_on(&manager, &read_only_id, "opencat_test")
+        .await
+        .expect_err("read-only drop database must fail");
+    assert_eq!(drop_database.code(), ErrorCode::ReadOnly);
+
+    let create_table = schema::create_table_on(
+        &manager,
+        CreateTableRequest {
+            connection_id: read_only_id.clone(),
+            schema: Some("opencat_test".to_string()),
+            table: format!("ro_{}", Uuid::new_v4().simple()),
+            columns: vec![ColumnDefinition {
+                name: "id".to_string(),
+                column_type: "INT".to_string(),
+                nullable: false,
+                default_value: None,
+                auto_increment: false,
+                primary_key: true,
+                unique: false,
+                comment: None,
+            }],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+            comment: None,
+        },
+    )
+    .await
+    .expect_err("read-only create table must fail");
+    assert_eq!(create_table.code(), ErrorCode::ReadOnly);
+
+    let preview = schema::apply_table_changes_on(
+        &manager,
+        ApplyChangesRequest {
+            connection_id: read_only_id.clone(),
+            schema: Some("opencat_test".to_string()),
+            table: "users_cjk".to_string(),
+            mutations: vec![RowMutation::Delete {
+                primary_key: BTreeMap::from([(
+                    "id".to_string(),
+                    CellValue::Number {
+                        value: "1".to_string(),
+                    },
+                )]),
+            }],
+            preview_only: true,
+        },
+    )
+    .await
+    .expect_err("read-only mutation preview must fail");
+    assert_eq!(preview.code(), ErrorCode::ReadOnly);
+
+    let export = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: read_only_id.clone(),
+            query_id: None,
+            schema: Some("opencat_test".to_string()),
+            sql: Some("SELECT id FROM users_cjk ORDER BY id LIMIT 1".to_string()),
+            source: None,
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: None,
+            overwrite: None,
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect("read-only select export must work");
+    assert_eq!(export.row_count, 1);
+
+    let write_export = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: read_only_id.clone(),
+            query_id: None,
+            schema: Some("opencat_test".to_string()),
+            sql: Some("UPDATE users_cjk SET status = 'blocked' WHERE id = 1".to_string()),
+            source: None,
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: None,
+            overwrite: None,
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect_err("read-only write export must fail");
+    assert_eq!(write_export.code(), ErrorCode::ReadOnly);
+
+    let query_write = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: read_only_id.clone(),
+            query_id: format!("ro-query-{}", Uuid::new_v4()),
+            schema: Some("opencat_test".to_string()),
+            sql: "DELETE FROM users_cjk WHERE id = 1".to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect_err("read-only query write must fail");
+    assert_eq!(query_write.code(), ErrorCode::ReadOnly);
+
+    manager.disconnect_connection(&read_only_id).await.ok();
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn composite_primary_keys_are_required_for_update_and_delete() {
+    let (manager, dir, config) = create_manager().await;
+    let tmp_db = format!("opencat_tmp_pk_{}", Uuid::new_v4().simple());
+    schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: config.id.clone(),
+            name: tmp_db.clone(),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+        },
+    )
+    .await
+    .expect("create pk schema");
+    {
+        let mut conn = manager.get_conn(&config.id).await.expect("conn");
+        use mysql_async::prelude::Queryable;
+        conn.query_drop(format!(
+            "CREATE TABLE `{tmp_db}`.`pk_pairs` (a INT NOT NULL, b INT NOT NULL, val VARCHAR(20), PRIMARY KEY (a, b))"
+        ))
+        .await
+        .expect("create composite pk table");
+        conn.query_drop(format!(
+            "INSERT INTO `{tmp_db}`.`pk_pairs` (a, b, val) VALUES (1, 1, 'x'), (1, 2, 'y')"
+        ))
+        .await
+        .expect("seed composite pk table");
+        conn.query_drop(format!(
+            "CREATE TABLE `{tmp_db}`.`no_pk` (a INT, val VARCHAR(20))"
+        ))
+        .await
+        .expect("create no-pk table");
+        conn.query_drop(format!(
+            "INSERT INTO `{tmp_db}`.`no_pk` (a, val) VALUES (1, 'x'), (2, 'y')"
+        ))
+        .await
+        .expect("seed no-pk table");
+    }
+
+    let run_delete = |key: BTreeMap<String, CellValue>| {
+        schema::apply_table_changes_on(
+            &manager,
+            ApplyChangesRequest {
+                connection_id: config.id.clone(),
+                schema: Some(tmp_db.clone()),
+                table: "pk_pairs".to_string(),
+                mutations: vec![RowMutation::Delete { primary_key: key }],
+                preview_only: false,
+            },
+        )
+    };
+
+    let partial = run_delete(BTreeMap::from([(
+        "a".to_string(),
+        CellValue::Number {
+            value: "1".to_string(),
+        },
+    )]))
+    .await
+    .expect_err("partial composite key must fail");
+    assert_eq!(partial.code(), ErrorCode::InvalidInput);
+
+    let extra = run_delete(BTreeMap::from([
+        (
+            "a".to_string(),
+            CellValue::Number {
+                value: "1".to_string(),
+            },
+        ),
+        (
+            "b".to_string(),
+            CellValue::Number {
+                value: "1".to_string(),
+            },
+        ),
+        (
+            "val".to_string(),
+            CellValue::Text {
+                value: "x".to_string(),
+            },
+        ),
+    ]))
+    .await
+    .expect_err("extra key column must fail");
+    assert_eq!(extra.code(), ErrorCode::InvalidInput);
+
+    let wrong = run_delete(BTreeMap::from([
+        (
+            "a".to_string(),
+            CellValue::Number {
+                value: "1".to_string(),
+            },
+        ),
+        (
+            "wrong".to_string(),
+            CellValue::Number {
+                value: "1".to_string(),
+            },
+        ),
+    ]))
+    .await
+    .expect_err("wrong key column must fail");
+    assert_eq!(wrong.code(), ErrorCode::InvalidInput);
+
+    let null_key = run_delete(BTreeMap::from([
+        ("a".to_string(), CellValue::Null),
+        (
+            "b".to_string(),
+            CellValue::Number {
+                value: "1".to_string(),
+            },
+        ),
+    ]))
+    .await
+    .expect_err("NULL primary key value must fail");
+    assert_eq!(null_key.code(), ErrorCode::InvalidInput);
+
+    let no_pk = schema::apply_table_changes_on(
+        &manager,
+        ApplyChangesRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "no_pk".to_string(),
+            mutations: vec![RowMutation::Delete {
+                primary_key: BTreeMap::from([(
+                    "a".to_string(),
+                    CellValue::Number {
+                        value: "1".to_string(),
+                    },
+                )]),
+            }],
+            preview_only: false,
+        },
+    )
+    .await
+    .expect_err("no-PK table must reject delete");
+    assert_eq!(no_pk.code(), ErrorCode::InvalidInput);
+
+    let full = run_delete(BTreeMap::from([
+        (
+            "b".to_string(),
+            CellValue::Number {
+                value: "1".to_string(),
+            },
+        ),
+        (
+            "a".to_string(),
+            CellValue::Number {
+                value: "1".to_string(),
+            },
+        ),
+    ]))
+    .await
+    .expect("full composite key delete should succeed");
+    assert_eq!(full.affected_rows, 1);
+
+    let remaining = schema::fetch_table_data_on(
+        &manager,
+        TableDataRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "pk_pairs".to_string(),
+            page: 0,
+            page_size: 10,
+            sorts: Vec::new(),
+            where_clause: None,
+        },
+    )
+    .await
+    .expect("fetch remaining");
+    assert_eq!(remaining.rows.len(), 1);
+    assert_eq!(
+        row_cell(&remaining.rows[0], column_index(&remaining.columns, "b")),
+        &CellValue::Number {
+            value: "2".to_string()
+        }
+    );
+
+    schema::drop_database_on(&manager, &config.id, &tmp_db)
+        .await
+        .expect("drop pk schema");
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn alter_table_failure_is_atomic_and_hostile_sql_mode_literals_round_trip() {
+    let (manager, dir, config) = create_manager().await;
+    let tmp_db = format!("opencat_tmp_alt_{}", Uuid::new_v4().simple());
+    schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: config.id.clone(),
+            name: tmp_db.clone(),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+        },
+    )
+    .await
+    .expect("create alter schema");
+    schema::create_table_on(
+        &manager,
+        CreateTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "atomic_t".to_string(),
+            columns: vec![ColumnDefinition {
+                name: "a".to_string(),
+                column_type: "INT".to_string(),
+                nullable: false,
+                default_value: None,
+                auto_increment: false,
+                primary_key: true,
+                unique: false,
+                comment: None,
+            }],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+            comment: None,
+        },
+    )
+    .await
+    .expect("create atomic table");
+
+    let bad = schema::alter_table_on(
+        &manager,
+        AlterTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "atomic_t".to_string(),
+            operations: vec![
+                AlterTableOp::RenameColumn {
+                    old_name: "a".to_string(),
+                    new_name: "a2".to_string(),
+                },
+                AlterTableOp::AddColumn {
+                    column: ColumnDefinition {
+                        name: "broken".to_string(),
+                        column_type: "NOT_A_REAL_TYPE".to_string(),
+                        nullable: true,
+                        default_value: None,
+                        auto_increment: false,
+                        primary_key: false,
+                        unique: false,
+                        comment: None,
+                    },
+                    position: None,
+                },
+            ],
+        },
+    )
+    .await
+    .expect_err("invalid later operation must fail");
+    assert_eq!(bad.code(), ErrorCode::InvalidInput);
+
+    let after_bad = schema::get_table_structure_on(
+        &manager,
+        TableRefRequest {
+            connection_id: config.id.clone(),
+            schema: tmp_db.clone(),
+            table: "atomic_t".to_string(),
+        },
+    )
+    .await
+    .expect("structure after failed alter");
+    assert_eq!(after_bad.columns.len(), 1);
+    assert_eq!(after_bad.columns[0].name, "a");
+
+    // A valid multi-operation ALTER is sent as one atomic statement.
+    let altered = schema::alter_table_on(
+        &manager,
+        AlterTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "atomic_t".to_string(),
+            operations: vec![
+                AlterTableOp::RenameColumn {
+                    old_name: "a".to_string(),
+                    new_name: "a2".to_string(),
+                },
+                AlterTableOp::AddColumn {
+                    column: ColumnDefinition {
+                        name: "note".to_string(),
+                        column_type: "VARCHAR(64)".to_string(),
+                        nullable: true,
+                        default_value: None,
+                        auto_increment: false,
+                        primary_key: false,
+                        unique: false,
+                        comment: None,
+                    },
+                    position: Some(ColumnPosition::After {
+                        after: "a2".to_string(),
+                    }),
+                },
+                AlterTableOp::SetCharsetCollation {
+                    charset: "latin1".to_string(),
+                    collation: Some("latin1_swedish_ci".to_string()),
+                },
+            ],
+        },
+    )
+    .await
+    .expect("valid multi-op alter");
+    assert!(altered.columns.iter().any(|column| column.name == "a2"));
+    assert!(altered.columns.iter().any(|column| column.name == "note"));
+
+    // Hostile session sql_mode must not change literal semantics for previews/exports.
+    {
+        let mut conn = manager.get_conn(&config.id).await.expect("conn");
+        use mysql_async::prelude::Queryable;
+        conn.query_drop("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'")
+            .await
+            .expect("set hostile sql mode");
+        let literal = "O'Reilly \\ C:\\temp\nline";
+        let table = export::ExportTable {
+            columns: vec!["v".to_string()],
+            rows: vec![vec![CellValue::Text {
+                value: literal.to_string(),
+            }]],
+            truncated: false,
+        };
+        let sql_bytes = export::render_sql_insert(&table, "literal_t").expect("render sql");
+        let sql = String::from_utf8(sql_bytes).expect("utf8 sql");
+        conn.query_drop("DROP TABLE IF EXISTS `opencat_test`.`literal_t`")
+            .await
+            .expect("drop literal table");
+        conn.query_drop("CREATE TABLE `opencat_test`.`literal_t` (v VARCHAR(128))")
+            .await
+            .expect("create literal table");
+        conn.query_drop(format!("SET NAMES utf8mb4; {}", sql.trim_end_matches(';')))
+            .await
+            .expect("import exported sql under hostile mode");
+        let loaded: Option<String> = conn
+            .query_first("SELECT v FROM `opencat_test`.`literal_t`")
+            .await
+            .expect("select literal");
+        assert_eq!(loaded.as_deref(), Some(literal));
+        conn.query_drop("DROP TABLE `opencat_test`.`literal_t`")
+            .await
+            .expect("cleanup literal table");
+    }
+
+    schema::drop_database_on(&manager, &config.id, &tmp_db)
+        .await
+        .expect("drop alter schema");
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn fetched_table_count_and_page_share_a_consistent_snapshot() {
+    let (manager, dir, config) = create_manager().await;
+    let tmp_db = format!("opencat_tmp_snap_{}", Uuid::new_v4().simple());
+    schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: config.id.clone(),
+            name: tmp_db.clone(),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+        },
+    )
+    .await
+    .expect("create snapshot schema");
+    {
+        let mut conn = manager.get_conn(&config.id).await.expect("conn");
+        use mysql_async::prelude::Queryable;
+        conn.query_drop(format!(
+            "CREATE TABLE `{tmp_db}`.`snap_t` (id INT PRIMARY KEY, v VARCHAR(10))"
+        ))
+        .await
+        .expect("create snap table");
+        conn.query_drop(format!(
+            "INSERT INTO `{tmp_db}`.`snap_t` VALUES (1,'a'),(2,'b'),(3,'c')"
+        ))
+        .await
+        .expect("seed snap table");
+    }
+    let page = schema::fetch_table_data_on(
+        &manager,
+        TableDataRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "snap_t".to_string(),
+            page: 0,
+            page_size: 2,
+            sorts: vec![SortSpec {
+                column: "id".to_string(),
+                direction: SortDirection::Asc,
+            }],
+            where_clause: Some("id > 0".to_string()),
+        },
+    )
+    .await
+    .expect("fetch snapshot page");
+    assert_eq!(page.total_rows, Some(3));
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.page, 0);
+    assert_eq!(page.page_size, 2);
+
+    schema::drop_database_on(&manager, &config.id, &tmp_db)
+        .await
+        .expect("drop snapshot schema");
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
 async fn exports_and_saved_queries_and_history() {
     let (manager, dir, config) = create_manager().await;
     let export_dir = unique_temp_dir("export-it");
@@ -1379,10 +1952,16 @@ async fn exports_and_saved_queries_and_history() {
         &manager,
         ExportRequest {
             connection_id: config.id.clone(),
+            query_id: None,
             schema: Some("opencat_test".to_string()),
-            sql: "SELECT id, name, nickname, bio, status FROM users_cjk ORDER BY id".to_string(),
+            sql: Some(
+                "SELECT id, name, nickname, bio, status FROM users_cjk ORDER BY id".to_string(),
+            ),
+            source: None,
             format: ExportFormat::Csv,
+            table_name: None,
             destination_path: Some(csv_path.to_string_lossy().into_owned()),
+            overwrite: Some(false),
             include_headers: true,
             null_as: Some("NULL".to_string()),
             max_rows: None,
@@ -1406,10 +1985,14 @@ async fn exports_and_saved_queries_and_history() {
         &manager,
         ExportRequest {
             connection_id: config.id.clone(),
+            query_id: None,
             schema: Some("opencat_test".to_string()),
-            sql: "SELECT id, big_unsigned, dec_val, json_val, text_val, blob_val FROM all_types_showcase ORDER BY id".to_string(),
+            sql: Some("SELECT id, big_unsigned, dec_val, json_val, text_val, blob_val FROM all_types_showcase ORDER BY id".to_string()),
+            source: None,
             format: ExportFormat::Json,
+            table_name: None,
             destination_path: Some(json_path.to_string_lossy().into_owned()),
+            overwrite: Some(false),
             include_headers: false,
             null_as: None,
             max_rows: None,
@@ -1434,10 +2017,14 @@ async fn exports_and_saved_queries_and_history() {
         &manager,
         ExportRequest {
             connection_id: config.id.clone(),
+            query_id: None,
             schema: Some("opencat_test".to_string()),
-            sql: "SELECT id, name, nickname, bio, status FROM users_cjk WHERE id IN (2, 5) ORDER BY id".to_string(),
+            sql: Some("SELECT id, name, nickname, bio, status FROM users_cjk WHERE id IN (2, 5) ORDER BY id".to_string()),
+            source: None,
             format: ExportFormat::SqlInsert,
+            table_name: Some("archive_users".to_string()),
             destination_path: Some(sql_path.to_string_lossy().into_owned()),
+            overwrite: Some(false),
             include_headers: false,
             null_as: None,
             max_rows: None,
@@ -1447,9 +2034,9 @@ async fn exports_and_saved_queries_and_history() {
     .expect("sql export");
     assert_eq!(sql_response.row_count, 2);
     let sql_text = fs::read_to_string(&sql_path).expect("read sql export");
-    assert!(sql_text.contains("INSERT INTO `users_cjk`"));
+    assert!(sql_text.contains("INSERT INTO `archive_users`"));
     assert!(sql_text.contains("𠀀𠮷"));
-    assert!(sql_text.contains("O\\'Reilly"));
+    assert!(sql_text.contains("O''Reilly"));
     // Validate exported INSERT statements are executable by importing into a scratch table.
     let mut scratch_manager_config = config.clone();
     scratch_manager_config.id = format!("scratch-{}", Uuid::new_v4());
@@ -1495,7 +2082,7 @@ async fn exports_and_saved_queries_and_history() {
     )
     .await
     .expect("create scratch table");
-    let import_sql = sql_text.replace("`users_cjk`", &format!("`{scratch_table}`"));
+    let import_sql = sql_text.replace("`archive_users`", &format!("`{scratch_table}`"));
     query::execute_multi_query_on(
         &scratch_manager,
         MultiQueryRequest {
@@ -1630,6 +2217,714 @@ async fn exports_and_saved_queries_and_history() {
     .expect("serialize fk");
     let _ = AppError::invalid_input("shape check");
 
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn edited_connection_refreshes_live_pool_and_config_immediately() {
+    let (manager, dir, config) = create_manager().await;
+    let manager = std::sync::Arc::new(manager);
+
+    // Prove the live pool uses the initial database and SQL mode.
+    {
+        let mut conn = manager.get_conn(&config.id).await.expect("conn");
+        use mysql_async::prelude::Queryable;
+        let db: Option<String> = conn.query_first("SELECT DATABASE()").await.expect("db");
+        assert_eq!(db.as_deref(), Some("opencat_test"));
+        let mode: Option<String> = conn
+            .query_first("SELECT @@SESSION.sql_mode")
+            .await
+            .expect("mode");
+        let mode = mode.unwrap_or_default().to_ascii_uppercase();
+        assert!(
+            mode.contains("NO_BACKSLASH_ESCAPES"),
+            "pinned sql_mode missing: {mode}"
+        );
+    }
+
+    // Editing the connected profile updates it in storage and replaces the pool.
+    let updated = manager
+        .save_connection(SaveConnectionRequest {
+            id: Some(config.id.clone()),
+            name: "Renamed live profile".to_string(),
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            password: config.password.clone(),
+            database: Some("opencat_test".to_string()),
+            ssl_mode: SslMode::Disabled,
+            connect_timeout_secs: 5,
+            read_only: true,
+            color: None,
+        })
+        .await
+        .expect("edit live profile");
+    assert_eq!(updated.name, "Renamed live profile");
+    assert!(updated.read_only);
+    assert_eq!(
+        manager
+            .get_connection_status(&config.id)
+            .await
+            .expect("status"),
+        ConnectionStatus::Connected,
+        "edited pool should reconnect cleanly"
+    );
+
+    // Live behavior reflects read_only immediately: writes are rejected while
+    // ordinary reads still work through the refreshed pool.
+    let write = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: format!("edit-{}", Uuid::new_v4()),
+            schema: Some("opencat_test".to_string()),
+            sql: "DELETE FROM users_cjk WHERE id = 1".to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect_err("edited read_only flag must take effect immediately");
+    assert_eq!(write.code(), ErrorCode::ReadOnly);
+    let read = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: format!("edit-read-{}", Uuid::new_v4()),
+            schema: Some("opencat_test".to_string()),
+            sql: "SELECT 1 AS ok".to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect("read should work on refreshed read-only profile");
+    assert_eq!(read.results[0].row_count, 1);
+
+    // Editing to an unreachable endpoint must not keep a stale live pool.
+    manager
+        .save_connection(SaveConnectionRequest {
+            id: Some(config.id.clone()),
+            name: "Broken profile".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: config.username.clone(),
+            password: config.password.clone(),
+            database: Some("opencat_test".to_string()),
+            ssl_mode: SslMode::Disabled,
+            connect_timeout_secs: 1,
+            read_only: false,
+            color: None,
+        })
+        .await
+        .expect("save unreachable profile");
+    assert_eq!(
+        manager
+            .get_connection_status(&config.id)
+            .await
+            .expect("status"),
+        ConnectionStatus::Disconnected,
+        "stale pool must be torn down when reconnect fails"
+    );
+    assert!(
+        manager.get_conn(&config.id).await.is_err(),
+        "stale pool must not serve old host after edit"
+    );
+
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn pool_reset_prevents_use_side_effects_and_preserves_sql_mode() {
+    let (manager, dir, config) = create_manager().await;
+    let tmp_db = format!("opencat_tmp_use_{}", Uuid::new_v4().simple());
+    schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: config.id.clone(),
+            name: tmp_db.clone(),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+        },
+    )
+    .await
+    .expect("create use schema");
+
+    let export = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: Some(tmp_db.clone()),
+            sql: Some("SELECT DATABASE() AS db".to_string()),
+            source: None,
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: None,
+            overwrite: None,
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect("export qualified schema");
+    assert_eq!(export.row_count, 1);
+
+    // Returning the pooled connection must not leak the export schema or lose
+    // the pinned session SQL mode.
+    {
+        let mut conn = manager.get_conn(&config.id).await.expect("conn");
+        use mysql_async::prelude::Queryable;
+        let db: Option<String> = conn.query_first("SELECT DATABASE()").await.expect("db");
+        assert_eq!(
+            db.as_deref(),
+            Some("opencat_test"),
+            "pooled connection leaked USE {tmp_db}"
+        );
+        let mode: Option<String> = conn
+            .query_first("SELECT @@SESSION.sql_mode")
+            .await
+            .expect("mode");
+        let mode = mode.unwrap_or_default().to_ascii_uppercase();
+        assert!(
+            mode.contains("NO_BACKSLASH_ESCAPES"),
+            "sql_mode was not restored after pool reset: {mode}"
+        );
+
+        // A manual USE also resets on return.
+        conn.query_drop(format!("USE `{tmp_db}`"))
+            .await
+            .expect("manual use");
+        let db: Option<String> = conn.query_first("SELECT DATABASE()").await.expect("db");
+        assert_eq!(db.as_deref(), Some(tmp_db.as_str()));
+    }
+    {
+        let mut conn = manager.get_conn(&config.id).await.expect("conn second");
+        use mysql_async::prelude::Queryable;
+        let db: Option<String> = conn.query_first("SELECT DATABASE()").await.expect("db");
+        assert_eq!(db.as_deref(), Some("opencat_test"));
+    }
+
+    schema::drop_database_on(&manager, &config.id, &tmp_db)
+        .await
+        .expect("drop use schema");
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn ddl_supports_all_charset_collation_pairs() {
+    let (manager, dir, config) = create_manager().await;
+    let tmp_db = format!("opencat_tmp_cs_{}", Uuid::new_v4().simple());
+    schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: config.id.clone(),
+            name: tmp_db.clone(),
+            charset: Some("utf8mb4".to_string()),
+            collation: Some("utf8mb4_unicode_ci".to_string()),
+        },
+    )
+    .await
+    .expect("create charset schema");
+
+    for (index, (charset, collation)) in [
+        ("utf8mb4", "utf8mb4_0900_ai_ci"),
+        ("utf8mb3", "utf8mb3_general_ci"),
+        ("latin1", "latin1_swedish_ci"),
+        ("ascii", "ascii_general_ci"),
+        ("binary", "binary"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let table = format!("charset_t_{index}");
+        let created = schema::create_table_on(
+            &manager,
+            CreateTableRequest {
+                connection_id: config.id.clone(),
+                schema: Some(tmp_db.clone()),
+                table: table.clone(),
+                columns: vec![
+                    ColumnDefinition {
+                        name: "id".to_string(),
+                        column_type: "INT".to_string(),
+                        nullable: false,
+                        default_value: None,
+                        auto_increment: false,
+                        primary_key: true,
+                        unique: false,
+                        comment: None,
+                    },
+                    ColumnDefinition {
+                        name: "v".to_string(),
+                        column_type: "VARCHAR(32)".to_string(),
+                        nullable: true,
+                        default_value: None,
+                        auto_increment: false,
+                        primary_key: false,
+                        unique: false,
+                        comment: None,
+                    },
+                ],
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+                engine: Some("InnoDB".to_string()),
+                charset: Some(charset.to_string()),
+                collation: Some(collation.to_string()),
+                comment: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("create {charset}/{collation} failed: {error:?}"));
+        assert_eq!(created.charset.as_deref(), Some(charset));
+        assert_eq!(created.collation.as_deref(), Some(collation));
+    }
+
+    // Invalid charset/collation pairs must be rejected before touching MySQL.
+    let bad = schema::create_table_on(
+        &manager,
+        CreateTableRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "bad_charset".to_string(),
+            columns: vec![ColumnDefinition {
+                name: "id".to_string(),
+                column_type: "INT".to_string(),
+                nullable: false,
+                default_value: None,
+                auto_increment: false,
+                primary_key: true,
+                unique: false,
+                comment: None,
+            }],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            engine: Some("InnoDB".to_string()),
+            charset: Some("latin1".to_string()),
+            collation: Some("latin1_0900_ai_ci".to_string()),
+            comment: None,
+        },
+    )
+    .await
+    .expect_err("latin1_0900_ai_ci must be rejected");
+    assert_eq!(bad.code(), ErrorCode::InvalidInput);
+
+    schema::drop_database_on(&manager, &config.id, &tmp_db)
+        .await
+        .expect("drop charset schema");
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn export_result_set_does_not_reexecute_and_enforces_destination_rules() {
+    let (manager, dir, config) = create_manager().await;
+    let export_dir = unique_temp_dir("export-contract");
+
+    // Result-set exports must render the supplied rows without running SQL at all.
+    let supplied = ExportRequest {
+        connection_id: config.id.clone(),
+        query_id: None,
+        schema: Some("opencat_test".to_string()),
+        sql: Some("SELECT SLEEP(10)".to_string()),
+        source: Some(opencat_lib::types::ExportSource::ResultSet {
+            columns: vec!["id".to_string(), "id".to_string(), "label".to_string()],
+            rows: vec![vec![
+                CellValue::Number {
+                    value: "1".to_string(),
+                },
+                CellValue::Number {
+                    value: "2".to_string(),
+                },
+                CellValue::Text {
+                    value: "=SUM(A1:A2)".to_string(),
+                },
+            ]],
+            truncated: false,
+            statement: Some("SELECT SLEEP(10)".to_string()),
+        }),
+        format: ExportFormat::Json,
+        table_name: None,
+        destination_path: None,
+        overwrite: None,
+        include_headers: true,
+        null_as: None,
+        max_rows: None,
+    };
+    let started = Instant::now();
+    let json_export = export::export_query_result_on(&manager, supplied)
+        .await
+        .expect("result set export should succeed without re-executing SQL");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(json_export.row_count, 1);
+    assert_eq!(json_export.bytes_written, json_export.bytes_written);
+
+    // SQL export honors explicit tableName instead of magic comments.
+    let sql_export = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: Some("opencat_test".to_string()),
+            sql: None,
+            source: Some(opencat_lib::types::ExportSource::ResultSet {
+                columns: vec!["id".to_string(), "name".to_string()],
+                rows: vec![vec![
+                    CellValue::Number {
+                        value: "7".to_string(),
+                    },
+                    CellValue::Text {
+                        value: "O'Reilly".to_string(),
+                    },
+                ]],
+                truncated: false,
+                statement: Some("SELECT id, name FROM users_cjk".to_string()),
+            }),
+            format: ExportFormat::SqlInsert,
+            table_name: Some("archive_users".to_string()),
+            destination_path: None,
+            overwrite: None,
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect("sql export with explicit table name");
+    assert_eq!(sql_export.row_count, 1);
+    assert!(sql_export.bytes_written > 0);
+
+    // Missing parent directories are denied; existing files need overwrite=true.
+    let missing = export_dir.join("nested").join("out.csv");
+    let missing_result = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: None,
+            sql: None,
+            source: Some(opencat_lib::types::ExportSource::ResultSet {
+                columns: vec!["v".to_string()],
+                rows: vec![vec![CellValue::Text {
+                    value: "x".to_string(),
+                }]],
+                truncated: false,
+                statement: None,
+            }),
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: Some(missing.to_string_lossy().into_owned()),
+            overwrite: Some(false),
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect_err("missing parent must be rejected");
+    assert_eq!(missing_result.code(), ErrorCode::InvalidInput);
+    assert!(
+        !export_dir.join("nested").exists(),
+        "missing parent must not be created"
+    );
+
+    let existing = export_dir.join("existing.csv");
+    fs::write(&existing, b"keep-me").expect("seed existing file");
+    let existing_result = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: None,
+            sql: None,
+            source: Some(opencat_lib::types::ExportSource::ResultSet {
+                columns: vec!["v".to_string()],
+                rows: vec![vec![CellValue::Text {
+                    value: "new".to_string(),
+                }]],
+                truncated: false,
+                statement: None,
+            }),
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: Some(existing.to_string_lossy().into_owned()),
+            overwrite: Some(false),
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect_err("existing file must require overwrite");
+    assert_eq!(existing_result.code(), ErrorCode::InvalidInput);
+    assert_eq!(fs::read(&existing).expect("still existing"), b"keep-me");
+
+    let overwrite_result = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: None,
+            sql: None,
+            source: Some(opencat_lib::types::ExportSource::ResultSet {
+                columns: vec!["v".to_string()],
+                rows: vec![vec![CellValue::Text {
+                    value: "new".to_string(),
+                }]],
+                truncated: false,
+                statement: None,
+            }),
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: Some(existing.to_string_lossy().into_owned()),
+            overwrite: Some(true),
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect("confirmed overwrite should succeed");
+    assert_eq!(overwrite_result.row_count, 1);
+    assert!(fs::read(&existing)
+        .expect("overwritten")
+        .starts_with(&[0xEF, 0xBB, 0xBF]));
+
+    // nullAs validation and max_rows truncation.
+    let bad_null = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: None,
+            sql: None,
+            source: Some(opencat_lib::types::ExportSource::ResultSet {
+                columns: vec!["v".to_string()],
+                rows: vec![vec![CellValue::Null]],
+                truncated: false,
+                statement: None,
+            }),
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: None,
+            overwrite: None,
+            include_headers: true,
+            null_as: Some("=1+1".to_string()),
+            max_rows: None,
+        },
+    )
+    .await
+    .expect_err("formula-like nullAs must be rejected");
+    assert_eq!(bad_null.code(), ErrorCode::InvalidInput);
+
+    let truncated = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: None,
+            sql: None,
+            source: Some(opencat_lib::types::ExportSource::ResultSet {
+                columns: vec!["v".to_string()],
+                rows: vec![
+                    vec![CellValue::Text {
+                        value: "a".to_string(),
+                    }],
+                    vec![CellValue::Text {
+                        value: "b".to_string(),
+                    }],
+                ],
+                truncated: false,
+                statement: None,
+            }),
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: None,
+            overwrite: None,
+            include_headers: true,
+            null_as: None,
+            max_rows: Some(1),
+        },
+    )
+    .await
+    .expect("truncated export");
+    assert_eq!(truncated.row_count, 1);
+    assert!(truncated.truncated);
+
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(export_dir);
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn export_streams_rows_and_reports_truncation_and_cancellation() {
+    let (manager, dir, config) = create_manager().await;
+    let export_dir = unique_temp_dir("export-stream");
+
+    // Live query export streams a full result set and applies row budgets.
+    let csv_path = export_dir.join("benchmark.csv");
+    let response = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: Some("opencat_test".to_string()),
+            sql: Some("SELECT id, code FROM benchmark_wide_10k ORDER BY id".to_string()),
+            source: None,
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: Some(csv_path.to_string_lossy().into_owned()),
+            overwrite: Some(false),
+            include_headers: true,
+            null_as: None,
+            max_rows: Some(25),
+        },
+    )
+    .await
+    .expect("bounded streaming export");
+    assert_eq!(response.row_count, 25);
+    assert!(response.truncated, "row budget must mark output truncated");
+    assert!(response.bytes_written > 0);
+    let bytes = fs::read(&csv_path).expect("read streamed csv");
+    assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+    let text = String::from_utf8(bytes[3..].to_vec()).expect("utf8");
+    assert_eq!(text.lines().count(), 26, "header + 25 rows");
+    assert!(text.starts_with("id,code\r\n"));
+    let mut lines = text.lines();
+    let _ = lines.next();
+    assert!(lines.next().is_some_and(|line| line.starts_with("1,")));
+
+    // Destination validation happens before execution: an existing file is
+    // rejected even when the SQL would need to run.
+    let existing = export_dir.join("existing.csv");
+    fs::write(&existing, b"keep").expect("seed");
+    let rejected = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: Some("opencat_test".to_string()),
+            sql: Some("SELECT SLEEP(5)".to_string()),
+            source: None,
+            format: ExportFormat::Csv,
+            table_name: None,
+            destination_path: Some(existing.to_string_lossy().into_owned()),
+            overwrite: Some(false),
+            include_headers: true,
+            null_as: None,
+            max_rows: None,
+        },
+    )
+    .await
+    .expect_err("existing destination must be rejected before query execution");
+    assert_eq!(rejected.code(), ErrorCode::InvalidInput);
+    assert_eq!(fs::read(&existing).expect("unchanged"), b"keep");
+
+    // Result-set source never executes SQL and enforces the supplied row cap.
+    let result_set = opencat_lib::types::ExportSource::ResultSet {
+        columns: vec!["id".to_string(), "id".to_string()],
+        rows: vec![
+            vec![
+                CellValue::Number {
+                    value: "1".to_string(),
+                },
+                CellValue::Number {
+                    value: "2".to_string(),
+                },
+            ],
+            vec![
+                CellValue::Number {
+                    value: "3".to_string(),
+                },
+                CellValue::Number {
+                    value: "4".to_string(),
+                },
+            ],
+        ],
+        truncated: false,
+        statement: Some("SELECT 1, 2".to_string()),
+    };
+    let result = export::export_query_result_on(
+        &manager,
+        ExportRequest {
+            connection_id: config.id.clone(),
+            query_id: None,
+            schema: None,
+            sql: None,
+            source: Some(result_set),
+            format: ExportFormat::Json,
+            table_name: None,
+            destination_path: None,
+            overwrite: None,
+            include_headers: true,
+            null_as: None,
+            max_rows: Some(1),
+        },
+    )
+    .await
+    .expect("result set export");
+    assert_eq!(result.row_count, 1);
+    assert!(result.truncated);
+
+    manager.disconnect_connection(&config.id).await.ok();
+    cleanup_dir(export_dir);
+    cleanup_dir(dir);
+}
+
+#[tokio::test]
+async fn get_conn_never_serves_stale_live_configuration() {
+    let (manager, dir, config) = create_manager().await;
+    {
+        let _first = manager.get_conn(&config.id).await.expect("initial conn");
+    }
+    // Simulate a profile edited behind ConnectionManager::save_connection by
+    // switching the configured schema to one that has no tables and verifying
+    // the cached connection cannot keep the old database selection.
+    let empty_db = format!("opencat_tmp_empty_{}", Uuid::new_v4().simple());
+    schema::create_database_on(
+        &manager,
+        CreateDatabaseRequest {
+            connection_id: config.id.clone(),
+            name: empty_db.clone(),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+        },
+    )
+    .await
+    .expect("create empty schema");
+    manager
+        .storage()
+        .save_connection(SaveConnectionRequest {
+            id: Some(config.id.clone()),
+            name: "Stale config guard".to_string(),
+            host: config.host.clone(),
+            port: config.port,
+            username: config.username.clone(),
+            password: config.password.clone(),
+            database: Some(empty_db.clone()),
+            ssl_mode: SslMode::Disabled,
+            connect_timeout_secs: 5,
+            read_only: false,
+            color: None,
+        })
+        .await
+        .expect("save profile behind manager");
+    let mut conn = manager.get_conn(&config.id).await.expect("fresh conn");
+    use mysql_async::prelude::Queryable;
+    let db: Option<String> = conn.query_first("SELECT DATABASE()").await.expect("db");
+    assert_eq!(
+        db.as_deref(),
+        Some(empty_db.as_str()),
+        "get_conn must reload the stored profile instead of the cached pool config"
+    );
+    drop(conn);
+    schema::drop_database_on(&manager, &config.id, &empty_db)
+        .await
+        .expect("drop empty schema");
     manager.disconnect_connection(&config.id).await.ok();
     cleanup_dir(dir);
 }

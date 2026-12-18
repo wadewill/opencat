@@ -11,12 +11,13 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ipc } from "../../api/client";
 import { Button } from "../../components/ui/Button";
 import { Modal } from "../../components/ui/Modal";
 import { reportIpcError, useAppStore } from "../../stores/useAppStore";
+import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useTabStore, type TableStructureTab } from "../../stores/useTabStore";
 import type {
   AlterTableOp,
@@ -25,7 +26,7 @@ import type {
   IndexSchema,
   TableStructure,
 } from "../../types/ipc";
-import { cn } from "../../lib/utils";
+import { cn, validateMysqlColumnType } from "../../lib/utils";
 
 interface TableStructureViewProps {
   tab: TableStructureTab;
@@ -75,6 +76,7 @@ function ColumnEditorModal({ open, mode, initial, onClose, onSubmit }: ColumnFor
   const [defaultDraft, setDefaultDraft] = useState("");
   const [commentDraft, setCommentDraft] = useState("");
   const [nameError, setNameError] = useState("");
+  const [formError, setFormError] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -92,6 +94,7 @@ function ColumnEditorModal({ open, mode, initial, onClose, onSubmit }: ColumnFor
     setDefaultDraft(base.defaultValue ?? "");
     setCommentDraft(base.comment ?? "");
     setNameError("");
+    setFormError("");
   }, [initial, open]);
 
   const handleSubmit = (): void => {
@@ -99,7 +102,28 @@ function ColumnEditorModal({ open, mode, initial, onClose, onSubmit }: ColumnFor
       setNameError("请输入字段名");
       return;
     }
-    if (!form.columnType.trim()) return;
+    if (!form.columnType.trim()) {
+      setFormError("请输入字段类型");
+      return;
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(form.name.trim())) {
+      setNameError("字段名只能包含字母、数字、下划线和 $，且不能以数字开头");
+      return;
+    }
+    const typeCheck = validateMysqlColumnType(form.columnType);
+    if (!typeCheck.valid) {
+      setFormError(`字段类型无效：${typeCheck.message ?? "请使用例如 varchar(255) 或 decimal(12,2)"}`);
+      return;
+    }
+    if (form.primaryKey && form.nullable) {
+      setFormError("主键字段不能为 NULL");
+      return;
+    }
+    if (form.autoIncrement && !/^(?:tinyint|smallint|mediumint|int|integer|bigint)\b/i.test(form.columnType.trim())) {
+      setFormError("自动递增仅支持整数类型");
+      return;
+    }
+    setFormError("");
     onSubmit({
       ...form,
       name: form.name.trim(),
@@ -128,6 +152,7 @@ function ColumnEditorModal({ open, mode, initial, onClose, onSubmit }: ColumnFor
           <span className="text-[11px] text-muted">字段名</span>
           <input aria-label="字段名" autoFocus value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} className={cellInput} placeholder="column_name" />
           {nameError ? <span className="text-[10px] text-danger">{nameError}</span> : null}
+          {formError ? <span className="text-[10px] text-danger">{formError}</span> : null}
         </label>
         <label className="col-span-1 space-y-1">
           <span className="text-[11px] text-muted">类型</span>
@@ -166,10 +191,23 @@ function ColumnEditorModal({ open, mode, initial, onClose, onSubmit }: ColumnFor
 
 export function TableStructureView({ tab }: TableStructureViewProps) {
   const updateTab = useTabStore((state) => state.updateTab);
+  const markStructureDirty = useTabStore((state) => state.markStructureDirty);
+  const connection = useConnectionStore((state) => state.connections.find((item) => item.id === tab.connectionId));
+  const readOnly = Boolean(connection?.readOnly);
   const [structure, setStructure] = useState<TableStructure | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [pendingOps, setPendingOps] = useState<AlterTableOp[]>([]);
+  const storeTab = useTabStore((state) => state.tabs.find((item) => item.id === tab.id));
+  const pendingOps = storeTab?.type === "table-structure" ? storeTab.pendingOps : tab.pendingOps;
+  const setPendingOps = useCallback(
+    (updater: AlterTableOp[] | ((previous: AlterTableOp[]) => AlterTableOp[])): void => {
+      const latest = useTabStore.getState().tabs.find((item) => item.id === tab.id);
+      const previous = latest?.type === "table-structure" ? latest.pendingOps : [];
+      const next = typeof updater === "function" ? updater(previous) : updater;
+      updateTab<TableStructureTab>(tab.id, { pendingOps: next });
+    },
+    [tab.id, updateTab],
+  );
   const [columnEditor, setColumnEditor] = useState<{ open: boolean; mode: "add" | "edit"; initial: ColumnDefinition | null; originalName?: string }>({
     open: false,
     mode: "add",
@@ -179,12 +217,34 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
   const [indexName, setIndexName] = useState("");
   const [indexColumns, setIndexColumns] = useState("");
   const [indexUnique, setIndexUnique] = useState(false);
-  const [commentDraft, setCommentDraft] = useState("");
+  const persistedCommentDraft = storeTab?.type === "table-structure" ? storeTab.commentDraft : tab.commentDraft;
+  const commentDraft = persistedCommentDraft ?? structure?.comment ?? "";
+  const setCommentDraft = useCallback(
+    (value: string | ((previous: string) => string)): void => {
+      const latest = useTabStore.getState().tabs.find((item) => item.id === tab.id);
+      const fallback = structure?.comment ?? "";
+      const previous = latest?.type === "table-structure" ? latest.commentDraft ?? fallback : fallback;
+      const next = typeof value === "function" ? value(previous) : value;
+      updateTab<TableStructureTab>(tab.id, { commentDraft: next === fallback ? null : next });
+    },
+    [structure?.comment, tab.id, updateTab],
+  );
   const [previewOpen, setPreviewOpen] = useState(false);
   const [applying, setApplying] = useState(false);
 
-  const load = useCallback(async (): Promise<void> => {
-    if (!tab.database) return;
+  const dirtyRef = useRef(false);
+  dirtyRef.current = pendingOps.length > 0 || (structure !== null && commentDraft !== (structure.comment ?? ""));
+
+  const load = useCallback(async (allowDirty = false): Promise<boolean> => {
+    if (!tab.database) return false;
+    if (dirtyRef.current && !allowDirty) {
+      useAppStore.getState().pushToast({
+        kind: "warning",
+        title: "有未应用的更改",
+        message: "请先应用或放弃当前表结构变更后再刷新。",
+      });
+      return false;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -193,19 +253,34 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
         schema: tab.database,
         table: tab.table,
       });
+      const latest = useTabStore.getState().tabs.find((item) => item.id === tab.id);
+      const hasPersistedEdits =
+        latest?.type === "table-structure" &&
+        (latest.pendingOps.length > 0 || latest.commentDraft !== null);
       setStructure(response);
-      setCommentDraft(response.comment ?? "");
-      setPendingOps([]);
+      if (!hasPersistedEdits) {
+        updateTab<TableStructureTab>(tab.id, {
+          pendingOps: [],
+          commentDraft: null,
+          dirty: false,
+          pendingOpCount: 0,
+        });
+      }
+      return true;
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "读取表结构失败");
       reportIpcError(err, "读取表结构失败");
+      return false;
     } finally {
       setLoading(false);
     }
-  }, [tab.connectionId, tab.database, tab.table]);
+  }, [tab.connectionId, tab.database, tab.id, tab.table, updateTab]);
 
   useEffect(() => {
-    void load();
+    // Initial mount may restore a tab that already has persisted pending ops;
+    // load the base structure without clearing them. Manual refresh stays
+    // guarded by the dirty check above.
+    void load(true);
   }, [load]);
 
   const columns = useMemo(() => {
@@ -255,8 +330,21 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
 
   const hasCommentChange = structure !== null && commentDraft !== (structure.comment ?? "");
   const dirty = pendingOps.length > 0 || hasCommentChange;
+  const pendingOpCount = pendingOps.length + (hasCommentChange ? 1 : 0);
+
+  useEffect(() => {
+    markStructureDirty(tab.id, !readOnly && dirty, pendingOpCount);
+  }, [dirty, markStructureDirty, pendingOpCount, readOnly, tab.id]);
 
   const applyColumn = (definition: ColumnDefinition): void => {
+    if (readOnly) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读连接不允许修改表结构。" });
+      return;
+    }
+    if (columns.some((column) => column.name === definition.name && columnEditor.mode === "add")) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "字段名已存在", message: definition.name });
+      return;
+    }
     if (columnEditor.mode === "add") {
       const previous = columns[columns.length - 1];
       setPendingOps((ops) => [
@@ -280,9 +368,22 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
   };
 
   const addIndex = (): void => {
+    if (readOnly) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读连接不允许修改表结构。" });
+      return;
+    }
     const cols = indexColumns.split(",").map((item) => item.trim()).filter(Boolean);
     if (!indexName.trim() || cols.length === 0) {
       useAppStore.getState().pushToast({ kind: "warning", title: "请填写索引名称与列" });
+      return;
+    }
+    if (indexes.some((item) => item.name === indexName.trim())) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "索引名称已存在", message: indexName.trim() });
+      return;
+    }
+    const missing = cols.find((column) => !columns.some((item) => item.name === column));
+    if (missing) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "索引列不存在", message: missing });
       return;
     }
     const idx: IndexSchema = {
@@ -300,8 +401,23 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
     setIndexUnique(false);
   };
 
+  const discardChanges = (): void => {
+    if (!structure) return;
+    updateTab<TableStructureTab>(tab.id, {
+      pendingOps: [],
+      commentDraft: null,
+      dirty: false,
+      pendingOpCount: 0,
+    });
+    setPreviewOpen(false);
+  };
+
   const handleApply = async (): Promise<void> => {
     if (!tab.database) return;
+    if (readOnly) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读连接不允许修改表结构。" });
+      return;
+    }
     const ops: AlterTableOp[] = [...pendingOps];
     if (hasCommentChange) ops.push({ kind: "setComment", comment: commentDraft });
     if (ops.length === 0) return;
@@ -314,8 +430,12 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
         operations: ops,
       });
       setStructure(response);
-      setCommentDraft(response.comment ?? "");
-      setPendingOps([]);
+      updateTab<TableStructureTab>(tab.id, {
+        pendingOps: [],
+        commentDraft: null,
+        dirty: false,
+        pendingOpCount: 0,
+      });
       setPreviewOpen(false);
       useAppStore.getState().pushToast({ kind: "success", title: "表结构已更新", message: `${ops.length} 项变更已应用` });
       useAppStore.getState().addActivity({ kind: "mutation", title: `修改表结构 ${tab.table}`, sql: `-- ${ops.length} ALTER TABLE 操作`, affectedRows: 0, success: true });
@@ -356,15 +476,17 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
           ))}
         </div>
         <div className="flex items-center gap-1.5">
-          {dirty ? <span className="text-[10px] font-medium text-warning">待应用 {pendingOps.length + (hasCommentChange ? 1 : 0)} 项</span> : null}
+          {readOnly ? <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">只读连接 · 结构只读</span> : null}
+          {dirty ? <span className="text-[10px] font-medium text-warning" data-testid="structure-dirty-indicator">待应用 {pendingOpCount} 项</span> : null}
+          {dirty ? <Button size="xs" variant="ghost" disabled={readOnly} onClick={discardChanges}>放弃更改</Button> : null}
           <Button size="xs" variant="ghost" icon={<RefreshCw size={12} className={loading ? "animate-spin" : ""} />} onClick={() => void load()}>刷新</Button>
           {tab.activeSubTab === "columns" ? (
-            <Button size="xs" variant="subtle" icon={<Plus size={12} />} onClick={() => setColumnEditor({ open: true, mode: "add", initial: null })}>添加字段</Button>
+            <Button size="xs" variant="subtle" icon={<Plus size={12} />} disabled={readOnly} title={readOnly ? "只读连接不允许修改表结构" : undefined} onClick={() => setColumnEditor({ open: true, mode: "add", initial: null })}>添加字段</Button>
           ) : null}
           {tab.activeSubTab === "indexes" ? (
-            <Button size="xs" variant="subtle" icon={<Plus size={12} />} onClick={() => setIndexEditor(true)}>添加索引</Button>
+            <Button size="xs" variant="subtle" icon={<Plus size={12} />} disabled={readOnly} title={readOnly ? "只读连接不允许修改表结构" : undefined} onClick={() => setIndexEditor(true)}>添加索引</Button>
           ) : null}
-          <Button size="xs" variant="primary" icon={applying ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />} disabled={!dirty || applying} onClick={() => setPreviewOpen(true)}>
+          <Button size="xs" variant="primary" icon={applying ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />} disabled={!dirty || applying || readOnly} title={readOnly ? "只读连接不允许修改表结构" : undefined} onClick={() => setPreviewOpen(true)}>
             预览 & 应用
           </Button>
         </div>
@@ -408,10 +530,10 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
                         <td className="max-w-[160px] truncate px-3 py-1.5 font-mono text-[10px] text-muted">{column.charset ? `${column.charset}` : "—"}</td>
                         <td className="max-w-[180px] truncate px-3 py-1.5 text-muted" title={column.comment ?? ""}>{column.comment || "—"}</td>
                         <td className="whitespace-nowrap px-3 py-1.5 text-right">
-                          <button type="button" aria-label={`编辑字段 ${column.name}`} onClick={() => setColumnEditor({ open: true, mode: "edit", initial: defFromSchema(column), originalName: column.name })} className="rounded p-1 text-muted hover:bg-raised hover:text-ink">
+                          <button type="button" aria-label={`编辑字段 ${column.name}`} disabled={readOnly} title={readOnly ? "只读连接不允许修改表结构" : undefined} onClick={() => setColumnEditor({ open: true, mode: "edit", initial: defFromSchema(column), originalName: column.name })} className="rounded p-1 text-muted hover:bg-raised hover:text-ink">
                             <Columns3 size={12} />
                           </button>
-                          <button type="button" aria-label={`删除字段 ${column.name}`} onClick={() => setPendingOps((ops) => [...ops, { kind: "dropColumn", name: column.name }])} className="rounded p-1 text-muted hover:bg-danger/10 hover:text-danger">
+                          <button type="button" aria-label={`删除字段 ${column.name}`} disabled={readOnly} title={readOnly ? "只读连接不允许修改表结构" : undefined} onClick={() => setPendingOps((ops) => [...ops, { kind: "dropColumn", name: column.name }])} className="rounded p-1 text-muted hover:bg-danger/10 hover:text-danger">
                             <Trash2 size={12} />
                           </button>
                         </td>
@@ -446,7 +568,7 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
                       <td className="px-3 py-2 text-muted">{idx.comment || "—"}</td>
                       <td className="px-3 py-2 text-right">
                         {!idx.primary ? (
-                          <button type="button" aria-label={`删除索引 ${idx.name}`} onClick={() => setPendingOps((ops) => [...ops, { kind: "dropIndex", name: idx.name }])} className="rounded p-1 text-muted hover:bg-danger/10 hover:text-danger">
+                          <button type="button" aria-label={`删除索引 ${idx.name}`} disabled={readOnly} title={readOnly ? "只读连接不允许修改表结构" : undefined} onClick={() => setPendingOps((ops) => [...ops, { kind: "dropIndex", name: idx.name }])} className="rounded p-1 text-muted hover:bg-danger/10 hover:text-danger">
                             <Trash2 size={12} />
                           </button>
                         ) : null}
@@ -512,6 +634,8 @@ export function TableStructureView({ tab }: TableStructureViewProps) {
         <input
           id="table-comment"
           value={commentDraft}
+          disabled={readOnly}
+          title={readOnly ? "只读连接不允许修改表注释" : undefined}
           onChange={(event) => setCommentDraft(event.target.value)}
           placeholder="为表添加说明…"
           className="h-7 min-w-0 flex-1 rounded border border-line bg-app px-2 text-[11px] text-ink outline-none focus:border-accent"

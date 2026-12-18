@@ -25,6 +25,9 @@ if (typeof window !== "undefined") {
     }
     Object.defineProperty(window, "ResizeObserver", { writable: true, value: ResizeObserverStub });
   }
+  if (typeof HTMLElement !== "undefined" && !HTMLElement.prototype.scrollIntoView) {
+    HTMLElement.prototype.scrollIntoView = () => undefined;
+  }
   if (!navigator.clipboard) {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,

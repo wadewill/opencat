@@ -112,6 +112,14 @@ impl ActiveQueryRegistry {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    pub fn invalidate_connection(&self, connection_id: &str) {
+        let mut queries = self
+            .queries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queries.retain(|_, query| query.connection_id != connection_id);
+    }
 }
 
 struct LiveConnection {
@@ -162,7 +170,48 @@ impl ConnectionManager {
         &self,
         request: crate::types::SaveConnectionRequest,
     ) -> AppResult<ConnectionSummary> {
-        self.storage.save_connection(request).await
+        let request_id = request.id.clone();
+        let summary = self.storage.save_connection(request).await?;
+        if let Some(connection_id) = request_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let was_live = {
+                let mut connections = self.connections.write().await;
+                connections.remove(connection_id)
+            };
+            if let Some(live) = was_live {
+                self.active_queries.invalidate_connection(connection_id);
+                tokio::spawn(async move {
+                    let _ = live.pool.disconnect().await;
+                });
+                if let Ok(fresh_config) = self.storage.get_connection(connection_id).await {
+                    match acquire_connection(&fresh_config).await {
+                        Ok((pool, conn)) => {
+                            drop(conn);
+                            let mut connections = self.connections.write().await;
+                            connections.insert(
+                                connection_id.to_string(),
+                                LiveConnection {
+                                    pool,
+                                    config: fresh_config,
+                                    status: ConnectionStatus::Connected,
+                                },
+                            );
+                            self.clear_transient_status(connection_id).await;
+                        }
+                        Err(_) => {
+                            self.set_transient_status(
+                                connection_id,
+                                ConnectionStatus::Disconnected,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(summary)
     }
 
     pub async fn list_connections(&self) -> AppResult<Vec<ConnectionSummary>> {
@@ -171,6 +220,21 @@ impl ConnectionManager {
 
     pub async fn get_connection(&self, connection_id: &str) -> AppResult<ConnectionConfig> {
         self.storage.get_connection(connection_id).await
+    }
+
+    pub async fn ensure_writable(
+        &self,
+        connection_id: &str,
+        operation: &str,
+    ) -> AppResult<ConnectionConfig> {
+        let config = self.storage.get_connection(connection_id).await?;
+        if config.read_only {
+            return Err(AppError::read_only(format!(
+                "Connection '{}' is configured as read-only; {} is blocked",
+                config.name, operation
+            )));
+        }
+        Ok(config)
     }
 
     pub async fn delete_connection(&self, connection_id: &str) -> AppResult<()> {
@@ -262,20 +326,53 @@ impl ConnectionManager {
     /// Returns a healthy pooled connection, transparently reconnecting when the
     /// server has dropped the existing session.
     pub async fn get_conn(&self, connection_id: &str) -> AppResult<Conn> {
-        let (pool, config) = self.existing_pool(connection_id).await.ok_or_else(|| {
-            AppError::connection_failed(
-                format!("Connection '{connection_id}' is not connected"),
-                None,
-                None,
-            )
-        })?;
+        let (mut pool, cached_config) =
+            self.existing_pool(connection_id).await.ok_or_else(|| {
+                AppError::connection_failed(
+                    format!("Connection '{connection_id}' is not connected"),
+                    None,
+                    None,
+                )
+            })?;
+        // Always resolve the current profile from storage instead of the
+        // cached copy. A profile edited concurrently (or saved before the
+        // live pool entry was rebuilt) must never keep serving stale host,
+        // credentials, database, SSL, timeout, or read-only configuration.
+        let config = match self.storage.get_connection(connection_id).await {
+            Ok(config) => {
+                if config != cached_config {
+                    self.rebuild_live_connection(&config).await?;
+                    if let Some((fresh_pool, _)) = self.existing_pool(connection_id).await {
+                        pool = fresh_pool;
+                    }
+                }
+                config
+            }
+            Err(_) => cached_config,
+        };
 
         match with_timeout(Duration::from_secs(timeout_secs(&config)), pool.get_conn()).await {
             Ok(Ok(mut conn)) => {
                 let ping =
                     with_timeout(Duration::from_secs(timeout_secs(&config)), conn.ping()).await;
                 match ping {
-                    Ok(Ok(())) => Ok(conn),
+                    Ok(Ok(())) => {
+                        // Defensive guard for older servers where setup commands
+                        // are not replayed after COM_RESET_CONNECTION.
+                        if let Some(database) = config
+                            .database
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                        {
+                            let quoted = crate::mysql_codec::quote_ident(database)?;
+                            if conn.query_drop(format!("USE {quoted}")).await.is_err() {
+                                drop(conn);
+                                return self.reconnect_from_config(&config).await;
+                            }
+                        }
+                        Ok(conn)
+                    }
                     _ => {
                         drop(conn);
                         self.reconnect_from_config(&config).await
@@ -294,7 +391,14 @@ impl ConnectionManager {
     }
 
     async fn reconnect_from_config(&self, config: &ConnectionConfig) -> AppResult<Conn> {
-        let (pool, conn) = match acquire_connection(config).await {
+        // Refresh the profile before reconnecting so a pool checkout failure
+        // cannot revive a stale endpoint or stale read-only/TLS settings.
+        let config = self
+            .storage
+            .get_connection(&config.id)
+            .await
+            .unwrap_or_else(|_| config.clone());
+        let (pool, conn) = match acquire_connection(&config).await {
             Ok(result) => result,
             Err(error) => {
                 let removed = {
@@ -326,6 +430,39 @@ impl ConnectionManager {
         }
         self.clear_transient_status(&config.id).await;
         Ok(conn)
+    }
+
+    async fn rebuild_live_connection(&self, config: &ConnectionConfig) -> AppResult<()> {
+        let old = {
+            let mut connections = self.connections.write().await;
+            connections.remove(&config.id)
+        };
+        if let Some(old) = old {
+            tokio::spawn(async move {
+                let _ = old.pool.disconnect().await;
+            });
+        }
+        match acquire_connection(config).await {
+            Ok((pool, conn)) => {
+                drop(conn);
+                let mut connections = self.connections.write().await;
+                connections.insert(
+                    config.id.clone(),
+                    LiveConnection {
+                        pool,
+                        config: config.clone(),
+                        status: ConnectionStatus::Connected,
+                    },
+                );
+                self.clear_transient_status(&config.id).await;
+                Ok(())
+            }
+            Err(error) => {
+                self.set_transient_status(&config.id, ConnectionStatus::Disconnected)
+                    .await;
+                Err(error)
+            }
+        }
     }
 
     pub async fn kill_query(&self, connection_id: &str, mysql_conn_id: u32) -> AppResult<()> {
@@ -399,17 +536,35 @@ fn build_opts_with_mode(config: &ConnectionConfig, ssl_mode: SslMode) -> AppResu
         .ok_or_else(|| AppError::internal("Invalid fixed MySQL pool constraints"))?;
     let pool_opts = PoolOpts::new()
         .with_constraints(pool_constraints)
-        .with_inactive_connection_ttl(Duration::from_secs(300));
+        .with_inactive_connection_ttl(Duration::from_secs(300))
+        .with_reset_connection(true);
+
+    let configured_database = config
+        .database
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    // MySQL's COM_RESET_CONNECTION resets session state but keeps the current
+    // database selection. Re-select the configured default database on every
+    // pool checkout/setup so an explicit `USE other_schema` cannot leak to the
+    // next borrower.
+    let mut setup = vec![
+        "SET NAMES utf8mb4".to_string(),
+        "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_ENGINE_SUBSTITUTION'".to_string(),
+    ];
+    if let Some(database) = configured_database.as_deref() {
+        let quoted = crate::mysql_codec::quote_ident(database)?;
+        setup.push(format!("USE {quoted}"));
+    }
 
     let builder = OptsBuilder::default()
         .ip_or_hostname(host)
         .tcp_port(config.port)
         .user(Some(config.username.clone()))
         .pass(Some(config.password.clone()))
-        .db_name(config.database.clone().filter(|value| !value.is_empty()))
+        .db_name(configured_database)
         .prefer_socket(false)
         .init(vec!["SET NAMES utf8mb4".to_string()])
-        .setup(vec!["SET NAMES utf8mb4".to_string()])
+        .setup(setup)
         .pool_opts(pool_opts)
         .ssl_opts(ssl_opts);
     Ok(Opts::from(builder))
@@ -638,7 +793,15 @@ mod tests {
         assert_eq!(opts.db_name(), Some("app"));
         assert!(!opts.prefer_socket());
         assert_eq!(opts.init(), &["SET NAMES utf8mb4".to_string()]);
-        assert_eq!(opts.setup(), &["SET NAMES utf8mb4".to_string()]);
+        assert_eq!(
+            opts.setup(),
+            &[
+                "SET NAMES utf8mb4".to_string(),
+                "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES,NO_ENGINE_SUBSTITUTION'".to_string(),
+                "USE `app`".to_string(),
+            ]
+        );
+        assert!(opts.pool_opts().reset_connection());
         assert_eq!(opts.pool_opts().constraints().min(), 0);
         assert_eq!(opts.pool_opts().constraints().max(), 10);
         assert!(opts.ssl_opts().is_none());

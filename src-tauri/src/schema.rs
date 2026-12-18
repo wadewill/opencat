@@ -1,6 +1,6 @@
 //! Schema browser, DDL introspection, table-data access and row mutations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 use mysql_async::prelude::Queryable;
@@ -11,8 +11,9 @@ use crate::connection::ConnectionManager;
 use crate::error::{AppError, AppResult};
 use crate::mysql_codec::{
     decode_row, encode_cell, format_sql_literal, is_valid_numeric_literal, map_mysql_error,
-    query_column_from_column, quote_ident, row_text, row_u64,
+    query_column_from_column, quote_ident, row_text, row_u64, try_format_sql_literal,
 };
+use crate::query::validate_where_predicate;
 use crate::types::{
     AlterTableOp, AlterTableRequest, ApplyChangesRequest, ApplyChangesResponse, CellValue,
     ColumnDefinition, ColumnPosition, ColumnSchema, CreateDatabaseRequest, CreateTableRequest,
@@ -47,15 +48,373 @@ fn validate_charset_name(value: &str, label: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Returns the canonical MySQL 8 default collation for a supported character
+/// set. UI and DDL paths must never blindly append `_0900_ai_ci`, which only
+/// exists for a subset of collations (for example `latin1` and `utf8mb3`).
+pub fn default_collation_for_charset(charset: &str) -> Option<&'static str> {
+    match charset.trim().to_ascii_lowercase().as_str() {
+        "utf8mb4" => Some("utf8mb4_0900_ai_ci"),
+        "utf8mb3" | "utf8" => Some("utf8mb3_general_ci"),
+        "latin1" => Some("latin1_swedish_ci"),
+        "ascii" => Some("ascii_general_ci"),
+        "binary" => Some("binary"),
+        "ucs2" => Some("ucs2_general_ci"),
+        "utf16" => Some("utf16_general_ci"),
+        "utf16le" => Some("utf16le_general_ci"),
+        "utf32" => Some("utf32_general_ci"),
+        "cp1250" => Some("cp1250_general_ci"),
+        "cp1251" => Some("cp1251_general_ci"),
+        "cp1256" => Some("cp1256_general_ci"),
+        "cp1257" => Some("cp1257_general_ci"),
+        _ => None,
+    }
+}
+
+fn canonical_charset(charset: &str) -> String {
+    let lower = charset.trim().to_ascii_lowercase();
+    if lower == "utf8" {
+        "utf8mb3".to_string()
+    } else {
+        lower
+    }
+}
+
+fn supported_collations_for_charset(charset: &str) -> &'static [&'static str] {
+    match charset {
+        "ascii" => &["ascii_bin", "ascii_general_ci"],
+        "binary" => &["binary"],
+        "cp1250" => &[
+            "cp1250_bin",
+            "cp1250_croatian_ci",
+            "cp1250_czech_cs",
+            "cp1250_general_ci",
+            "cp1250_polish_ci",
+        ],
+        "cp1251" => &[
+            "cp1251_bin",
+            "cp1251_bulgarian_ci",
+            "cp1251_general_ci",
+            "cp1251_general_cs",
+            "cp1251_ukrainian_ci",
+        ],
+        "cp1256" => &["cp1256_bin", "cp1256_general_ci"],
+        "cp1257" => &["cp1257_bin", "cp1257_general_ci", "cp1257_lithuanian_ci"],
+        "latin1" => &[
+            "latin1_bin",
+            "latin1_danish_ci",
+            "latin1_general_ci",
+            "latin1_general_cs",
+            "latin1_german1_ci",
+            "latin1_german2_ci",
+            "latin1_spanish_ci",
+            "latin1_swedish_ci",
+        ],
+        "ucs2" => &[
+            "ucs2_bin",
+            "ucs2_croatian_ci",
+            "ucs2_czech_ci",
+            "ucs2_danish_ci",
+            "ucs2_esperanto_ci",
+            "ucs2_estonian_ci",
+            "ucs2_general_ci",
+            "ucs2_general_mysql500_ci",
+            "ucs2_german2_ci",
+            "ucs2_hungarian_ci",
+            "ucs2_icelandic_ci",
+            "ucs2_latvian_ci",
+            "ucs2_lithuanian_ci",
+            "ucs2_persian_ci",
+            "ucs2_polish_ci",
+            "ucs2_romanian_ci",
+            "ucs2_roman_ci",
+            "ucs2_sinhala_ci",
+            "ucs2_slovak_ci",
+            "ucs2_slovenian_ci",
+            "ucs2_spanish2_ci",
+            "ucs2_spanish_ci",
+            "ucs2_swedish_ci",
+            "ucs2_turkish_ci",
+            "ucs2_unicode_520_ci",
+            "ucs2_unicode_ci",
+            "ucs2_vietnamese_ci",
+        ],
+        "utf16" => &[
+            "utf16_bin",
+            "utf16_croatian_ci",
+            "utf16_czech_ci",
+            "utf16_danish_ci",
+            "utf16_esperanto_ci",
+            "utf16_estonian_ci",
+            "utf16_general_ci",
+            "utf16_german2_ci",
+            "utf16_hungarian_ci",
+            "utf16_icelandic_ci",
+            "utf16_latvian_ci",
+            "utf16_lithuanian_ci",
+            "utf16_persian_ci",
+            "utf16_polish_ci",
+            "utf16_romanian_ci",
+            "utf16_roman_ci",
+            "utf16_sinhala_ci",
+            "utf16_slovak_ci",
+            "utf16_slovenian_ci",
+            "utf16_spanish2_ci",
+            "utf16_spanish_ci",
+            "utf16_swedish_ci",
+            "utf16_turkish_ci",
+            "utf16_unicode_520_ci",
+            "utf16_unicode_ci",
+            "utf16_vietnamese_ci",
+        ],
+        "utf16le" => &["utf16le_bin", "utf16le_general_ci"],
+        "utf32" => &[
+            "utf32_bin",
+            "utf32_croatian_ci",
+            "utf32_czech_ci",
+            "utf32_danish_ci",
+            "utf32_esperanto_ci",
+            "utf32_estonian_ci",
+            "utf32_general_ci",
+            "utf32_german2_ci",
+            "utf32_hungarian_ci",
+            "utf32_icelandic_ci",
+            "utf32_latvian_ci",
+            "utf32_lithuanian_ci",
+            "utf32_persian_ci",
+            "utf32_polish_ci",
+            "utf32_romanian_ci",
+            "utf32_roman_ci",
+            "utf32_sinhala_ci",
+            "utf32_slovak_ci",
+            "utf32_slovenian_ci",
+            "utf32_spanish2_ci",
+            "utf32_spanish_ci",
+            "utf32_swedish_ci",
+            "utf32_turkish_ci",
+            "utf32_unicode_520_ci",
+            "utf32_unicode_ci",
+            "utf32_vietnamese_ci",
+        ],
+        "utf8mb3" => &[
+            "utf8mb3_bin",
+            "utf8mb3_croatian_ci",
+            "utf8mb3_czech_ci",
+            "utf8mb3_danish_ci",
+            "utf8mb3_esperanto_ci",
+            "utf8mb3_estonian_ci",
+            "utf8mb3_general_ci",
+            "utf8mb3_general_mysql500_ci",
+            "utf8mb3_german2_ci",
+            "utf8mb3_hungarian_ci",
+            "utf8mb3_icelandic_ci",
+            "utf8mb3_latvian_ci",
+            "utf8mb3_lithuanian_ci",
+            "utf8mb3_persian_ci",
+            "utf8mb3_polish_ci",
+            "utf8mb3_romanian_ci",
+            "utf8mb3_roman_ci",
+            "utf8mb3_sinhala_ci",
+            "utf8mb3_slovak_ci",
+            "utf8mb3_slovenian_ci",
+            "utf8mb3_spanish2_ci",
+            "utf8mb3_spanish_ci",
+            "utf8mb3_swedish_ci",
+            "utf8mb3_tolower_ci",
+            "utf8mb3_turkish_ci",
+            "utf8mb3_unicode_520_ci",
+            "utf8mb3_unicode_ci",
+            "utf8mb3_vietnamese_ci",
+        ],
+        "utf8mb4" => &[
+            "utf8mb4_0900_ai_ci",
+            "utf8mb4_0900_as_ci",
+            "utf8mb4_0900_as_cs",
+            "utf8mb4_0900_bin",
+            "utf8mb4_bg_0900_ai_ci",
+            "utf8mb4_bg_0900_as_cs",
+            "utf8mb4_bin",
+            "utf8mb4_bs_0900_ai_ci",
+            "utf8mb4_bs_0900_as_cs",
+            "utf8mb4_croatian_ci",
+            "utf8mb4_cs_0900_ai_ci",
+            "utf8mb4_cs_0900_as_cs",
+            "utf8mb4_czech_ci",
+            "utf8mb4_danish_ci",
+            "utf8mb4_da_0900_ai_ci",
+            "utf8mb4_da_0900_as_cs",
+            "utf8mb4_de_pb_0900_ai_ci",
+            "utf8mb4_de_pb_0900_as_cs",
+            "utf8mb4_eo_0900_ai_ci",
+            "utf8mb4_eo_0900_as_cs",
+            "utf8mb4_esperanto_ci",
+            "utf8mb4_estonian_ci",
+            "utf8mb4_es_0900_ai_ci",
+            "utf8mb4_es_0900_as_cs",
+            "utf8mb4_es_trad_0900_ai_ci",
+            "utf8mb4_es_trad_0900_as_cs",
+            "utf8mb4_et_0900_ai_ci",
+            "utf8mb4_et_0900_as_cs",
+            "utf8mb4_general_ci",
+            "utf8mb4_german2_ci",
+            "utf8mb4_gl_0900_ai_ci",
+            "utf8mb4_gl_0900_as_cs",
+            "utf8mb4_hr_0900_ai_ci",
+            "utf8mb4_hr_0900_as_cs",
+            "utf8mb4_hungarian_ci",
+            "utf8mb4_hu_0900_ai_ci",
+            "utf8mb4_hu_0900_as_cs",
+            "utf8mb4_icelandic_ci",
+            "utf8mb4_is_0900_ai_ci",
+            "utf8mb4_is_0900_as_cs",
+            "utf8mb4_ja_0900_as_cs",
+            "utf8mb4_ja_0900_as_cs_ks",
+            "utf8mb4_latvian_ci",
+            "utf8mb4_la_0900_ai_ci",
+            "utf8mb4_la_0900_as_cs",
+            "utf8mb4_lithuanian_ci",
+            "utf8mb4_lt_0900_ai_ci",
+            "utf8mb4_lt_0900_as_cs",
+            "utf8mb4_lv_0900_ai_ci",
+            "utf8mb4_lv_0900_as_cs",
+            "utf8mb4_mn_cyrl_0900_ai_ci",
+            "utf8mb4_mn_cyrl_0900_as_cs",
+            "utf8mb4_nb_0900_ai_ci",
+            "utf8mb4_nb_0900_as_cs",
+            "utf8mb4_nn_0900_ai_ci",
+            "utf8mb4_nn_0900_as_cs",
+            "utf8mb4_persian_ci",
+            "utf8mb4_pl_0900_ai_ci",
+            "utf8mb4_pl_0900_as_cs",
+            "utf8mb4_polish_ci",
+            "utf8mb4_romanian_ci",
+            "utf8mb4_roman_ci",
+            "utf8mb4_ro_0900_ai_ci",
+            "utf8mb4_ro_0900_as_cs",
+            "utf8mb4_ru_0900_ai_ci",
+            "utf8mb4_ru_0900_as_cs",
+            "utf8mb4_sinhala_ci",
+            "utf8mb4_sk_0900_ai_ci",
+            "utf8mb4_sk_0900_as_cs",
+            "utf8mb4_slovak_ci",
+            "utf8mb4_slovenian_ci",
+            "utf8mb4_sl_0900_ai_ci",
+            "utf8mb4_sl_0900_as_cs",
+            "utf8mb4_spanish2_ci",
+            "utf8mb4_spanish_ci",
+            "utf8mb4_sr_latn_0900_ai_ci",
+            "utf8mb4_sr_latn_0900_as_cs",
+            "utf8mb4_sv_0900_ai_ci",
+            "utf8mb4_sv_0900_as_cs",
+            "utf8mb4_swedish_ci",
+            "utf8mb4_tr_0900_ai_ci",
+            "utf8mb4_tr_0900_as_cs",
+            "utf8mb4_turkish_ci",
+            "utf8mb4_unicode_520_ci",
+            "utf8mb4_unicode_ci",
+            "utf8mb4_vietnamese_ci",
+            "utf8mb4_vi_0900_ai_ci",
+            "utf8mb4_vi_0900_as_cs",
+            "utf8mb4_zh_0900_as_cs",
+        ],
+        _ => &[],
+    }
+}
+
+fn collation_matches_charset(charset: &str, collation: &str) -> bool {
+    let charset = canonical_charset(charset);
+    let collation = collation.trim().to_ascii_lowercase();
+    let supported = supported_collations_for_charset(&charset);
+    if supported.contains(&collation.as_str()) {
+        return true;
+    }
+    // MySQL 8 keeps the historical `utf8_` aliases for utf8mb3 collations.
+    if charset == "utf8mb3" {
+        if let Some(suffix) = collation.strip_prefix("utf8_") {
+            let utf8mb3_name = format!("utf8mb3_{suffix}");
+            return supported.contains(&utf8mb3_name.as_str());
+        }
+    }
+    false
+}
+
+fn validate_charset_collation(
+    charset: Option<&str>,
+    collation: Option<&str>,
+) -> AppResult<(Option<String>, Option<String>)> {
+    let charset = charset
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            validate_charset_name(value, "Character set")?;
+            if default_collation_for_charset(value).is_none() {
+                return Err(AppError::invalid_input(format!(
+                    "Unsupported character set '{value}'"
+                )));
+            }
+            Ok(canonical_charset(value))
+        })
+        .transpose()?;
+    let collation = collation
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            validate_charset_name(value, "Collation")?;
+            Ok::<String, AppError>(value.to_ascii_lowercase())
+        })
+        .transpose()?;
+
+    let effective_charset = if let Some(charset) = charset.as_deref() {
+        if let Some(collation) = collation.as_deref() {
+            if !collation_matches_charset(charset, collation) {
+                return Err(AppError::invalid_input(format!(
+                    "Collation '{collation}' does not belong to character set '{charset}'"
+                )));
+            }
+        }
+        Some(charset.to_string())
+    } else if let Some(collation) = collation.as_deref() {
+        let prefix = collation.split('_').next().unwrap_or_default();
+        let inferred = if prefix == "utf8" && canonical_charset(prefix) == "utf8mb3" {
+            "utf8mb3".to_string()
+        } else {
+            canonical_charset(prefix)
+        };
+        if default_collation_for_charset(&inferred).is_some()
+            && collation_matches_charset(&inferred, collation)
+        {
+            Some(inferred)
+        } else {
+            return Err(AppError::invalid_input(format!(
+                "Unsupported collation '{collation}'"
+            )));
+        }
+    } else {
+        None
+    };
+    Ok((effective_charset, collation))
+}
+
 fn validate_engine_name(value: &str) -> AppResult<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
-    {
-        return Err(AppError::invalid_input(
-            "Storage engine name contains unsupported characters",
-        ));
+    let normalized = value.trim().to_ascii_uppercase();
+    let supported = [
+        "INNODB",
+        "MYISAM",
+        "MEMORY",
+        "CSV",
+        "ARCHIVE",
+        "BLACKHOLE",
+        "FEDERATED",
+        "NDB",
+        "NDBCLUSTER",
+        "MERGE",
+        "MRG_MYISAM",
+        "EXAMPLE",
+        "PERFORMANCE_SCHEMA",
+    ];
+    if !supported.contains(&normalized.as_str()) {
+        return Err(AppError::invalid_input(format!(
+            "Unsupported storage engine '{value}'"
+        )));
     }
     Ok(())
 }
@@ -140,18 +499,17 @@ pub async fn create_database_on(
     manager: &ConnectionManager,
     request: CreateDatabaseRequest,
 ) -> AppResult<DatabaseInfo> {
+    manager
+        .ensure_writable(&request.connection_id, "CREATE DATABASE")
+        .await?;
     validate_object_name(&request.name, "Database name")?;
     let mut sql = format!("CREATE DATABASE {}", quote_ident(&request.name)?);
-    if let Some(charset) = request.charset.as_deref().filter(|value| !value.is_empty()) {
-        validate_charset_name(charset, "Character set")?;
+    let (charset, collation) =
+        validate_charset_collation(request.charset.as_deref(), request.collation.as_deref())?;
+    if let Some(charset) = charset {
         sql.push_str(&format!(" CHARACTER SET {charset}"));
     }
-    if let Some(collation) = request
-        .collation
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        validate_charset_name(collation, "Collation")?;
+    if let Some(collation) = collation {
         sql.push_str(&format!(" COLLATE {collation}"));
     }
 
@@ -188,6 +546,9 @@ pub async fn drop_database_on(
     connection_id: &str,
     database: &str,
 ) -> AppResult<()> {
+    manager
+        .ensure_writable(connection_id, "DROP DATABASE")
+        .await?;
     validate_object_name(database, "Database name")?;
     let mut conn = manager.get_conn(connection_id).await?;
     let sql = format!("DROP DATABASE {}", quote_ident(database)?);
@@ -494,40 +855,412 @@ async fn get_table_structure_with_conn(
     })
 }
 
-fn render_column_definition(column: &ColumnDefinition) -> AppResult<String> {
-    validate_object_name(&column.name, "Column name")?;
-    if column.column_type.trim().is_empty() {
+fn validate_mysql_column_type(column_type: &str) -> AppResult<String> {
+    let trimmed = column_type.trim();
+    if trimmed.is_empty() {
         return Err(AppError::invalid_input("Column type cannot be empty"));
     }
-    let column_type = column.column_type.trim();
-    if column_type.contains(';')
-        || column_type.contains('\0')
-        || column_type.contains("--")
-        || column_type.contains("/*")
-        || column_type.contains("*/")
-        || column_type.contains('#')
-        || column_type.contains('\n')
-        || column_type.contains('\r')
+    if trimmed.len() > 160 {
+        return Err(AppError::invalid_input("Column type is too long"));
+    }
+    if trimmed
+        .chars()
+        .any(|character| character == ';' || character == '\0' || character.is_control())
     {
         return Err(AppError::invalid_input(
-            "Column type contains unsafe SQL characters",
+            "Column type contains unsafe control characters",
         ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Split the base type from an optional balanced parameter list and any
+    // trailing modifiers (for example `BIGINT(20) UNSIGNED`).
+    let (base_owned, args_owned): (String, Option<String>) = match lower.find('(') {
+        Some(index) => {
+            let Some(close_index) = lower.rfind(')') else {
+                return Err(AppError::invalid_input(
+                    "Column type has an invalid parameter list",
+                ));
+            };
+            if close_index < index {
+                return Err(AppError::invalid_input(
+                    "Column type has an invalid parameter list",
+                ));
+            }
+            let args = lower[index + 1..close_index].trim();
+            if args.is_empty() || args.contains('(') || args.contains(')') {
+                return Err(AppError::invalid_input(
+                    "Column type has an invalid parameter list",
+                ));
+            }
+            let suffix = lower[close_index + 1..].trim();
+            let base = if suffix.is_empty() {
+                lower[..index].trim().to_string()
+            } else {
+                format!("{} {}", lower[..index].trim(), suffix)
+            };
+            (base, Some(args.to_string()))
+        }
+        None => (lower.clone(), None),
+    };
+    let base = base_owned.as_str();
+    let args = args_owned.as_deref();
+    let base_words = base.split_whitespace().collect::<Vec<_>>();
+    if base_words.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "Unsupported MySQL column type '{column_type}'"
+        )));
+    }
+    let type_name = base_words[0];
+    let normalized_words: Vec<&str> = match base_words.as_slice() {
+        ["double", "precision"] => vec!["double"],
+        ["character", "varying"] => vec!["varchar"],
+        ["national", "char"] => vec!["char"],
+        ["national", "varchar"] => vec!["varchar"],
+        ["national", "character"] => vec!["char"],
+        _ => base_words.clone(),
+    };
+    if normalized_words.is_empty() || normalized_words.len() > 3 {
+        return Err(AppError::invalid_input(format!(
+            "Unsupported MySQL column type '{column_type}'"
+        )));
+    }
+    let type_name = if matches!(base_words.as_slice(), ["double", "precision"]) {
+        "double"
+    } else if matches!(
+        base_words.as_slice(),
+        ["character", "varying"] | ["national", "varchar"] | ["national", "character", "varying"]
+    ) {
+        "varchar"
+    } else if matches!(
+        base_words.as_slice(),
+        ["national", "char"] | ["national", "character"]
+    ) {
+        "char"
+    } else {
+        type_name
+    };
+    let enum_like = matches!(type_name, "enum" | "set");
+    let allowed_chars = lower.chars().all(|character| {
+        character.is_ascii_alphanumeric()
+            || matches!(character, ' ' | '(' | ')' | ',' | '_')
+            || (enum_like && matches!(character, '\'' | '\\' | '"'))
+    });
+    if !allowed_chars {
+        return Err(AppError::invalid_input(
+            "Column type contains unsupported characters",
+        ));
+    }
+    let mut modifiers: &[&str] = match normalized_words.as_slice() {
+        [_, rest @ ..] => rest,
+        [] => &[],
+    };
+    if matches!(base_words.as_slice(), ["national", "character", "varying"]) {
+        modifiers = &["varying"];
+    }
+    let mut unsigned = false;
+    let mut varying = false;
+    for extra in modifiers {
+        match *extra {
+            "unsigned" => {
+                if unsigned {
+                    return Err(AppError::invalid_input(
+                        "Column type repeats the UNSIGNED modifier",
+                    ));
+                }
+                unsigned = true;
+            }
+            "signed" => {
+                if unsigned {
+                    return Err(AppError::invalid_input(
+                        "Column type cannot combine SIGNED and UNSIGNED",
+                    ));
+                }
+            }
+            "zerofill" => {}
+            "varying" => {
+                if varying {
+                    return Err(AppError::invalid_input(
+                        "Column type repeats the VARYING modifier",
+                    ));
+                }
+                varying = true;
+            }
+            other => {
+                return Err(AppError::invalid_input(format!(
+                    "Unsupported MySQL column type modifier '{other}'"
+                )));
+            }
+        }
+    }
+    let unsigned_or_variant = if varying {
+        Some("varying")
+    } else if unsigned {
+        Some("unsigned")
+    } else {
+        normalized_words.get(1).copied()
+    };
+    let integer_types = [
+        "tinyint",
+        "smallint",
+        "mediumint",
+        "int",
+        "integer",
+        "bigint",
+        "year",
+    ];
+    let string_types = ["char", "varchar", "binary", "varbinary"];
+    let blob_types = ["tinyblob", "blob", "mediumblob", "longblob"];
+    let text_types = ["tinytext", "text", "mediumtext", "longtext"];
+    let temporal_types = ["date", "datetime", "timestamp", "time", "year"];
+    let decimal_types = ["decimal", "dec", "numeric", "fixed"];
+    let float_types = ["float", "double", "real"];
+    let fixed_types = [
+        "bit",
+        "bool",
+        "boolean",
+        "json",
+        "geometry",
+        "point",
+        "linestring",
+        "polygon",
+        "multipoint",
+        "multilinestring",
+        "multipolygon",
+        "geometrycollection",
+        "enum",
+        "set",
+    ];
+
+    let validate_integer_args = |args: Option<&str>| -> AppResult<()> {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let value = args.parse::<u32>().map_err(|_| {
+            AppError::invalid_input("Integer display width must be a positive integer")
+        })?;
+        if value == 0 || value > 255 {
+            return Err(AppError::invalid_input(
+                "Integer display width must be between 1 and 255",
+            ));
+        }
+        Ok(())
+    };
+    let validate_decimal_args = |args: Option<&str>| -> AppResult<()> {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let parts = args.split(',').map(str::trim).collect::<Vec<_>>();
+        if parts.is_empty() || parts.len() > 2 {
+            return Err(AppError::invalid_input(
+                "Decimal type expects precision and optional scale",
+            ));
+        }
+        let precision = parts[0]
+            .parse::<u32>()
+            .map_err(|_| AppError::invalid_input("Decimal precision must be a positive integer"))?;
+        if precision == 0 || precision > 65 {
+            return Err(AppError::invalid_input(
+                "Decimal precision must be between 1 and 65",
+            ));
+        }
+        if let Some(scale) = parts.get(1) {
+            let scale = scale.parse::<u32>().map_err(|_| {
+                AppError::invalid_input("Decimal scale must be a non-negative integer")
+            })?;
+            if scale > precision || scale > 30 {
+                return Err(AppError::invalid_input(
+                    "Decimal scale must not exceed precision or 30",
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    if integer_types.contains(&type_name) {
+        validate_integer_args(args)?;
+        if type_name == "year" && args.is_some() {
+            return Err(AppError::invalid_input(
+                "YEAR does not accept a length parameter",
+            ));
+        }
+    } else if string_types.contains(&type_name) {
+        let Some(args) = args else {
+            return Err(AppError::invalid_input(format!(
+                "{type_name} requires a length parameter"
+            )));
+        };
+        let length = args.parse::<u32>().map_err(|_| {
+            AppError::invalid_input("String/binary length must be a positive integer")
+        })?;
+        if length == 0 || length > 65_535 {
+            return Err(AppError::invalid_input(
+                "String/binary length must be between 1 and 65535",
+            ));
+        }
+        if type_name == "varchar" && unsigned_or_variant == Some("varying") {
+            return Err(AppError::invalid_input(
+                "VARCHAR cannot use the VARYING modifier",
+            ));
+        }
+    } else if blob_types.contains(&type_name) || text_types.contains(&type_name) {
+        if args.is_some() {
+            return Err(AppError::invalid_input(format!(
+                "{type_name} does not accept parameters"
+            )));
+        }
+    } else if temporal_types.contains(&type_name) {
+        if let Some(args) = args {
+            let fractional = args.parse::<u32>().map_err(|_| {
+                AppError::invalid_input("Fractional seconds precision must be 0..6")
+            })?;
+            if fractional > 6 || type_name == "date" || type_name == "year" {
+                return Err(AppError::invalid_input("Unsupported temporal precision"));
+            }
+        }
+    } else if decimal_types.contains(&type_name) {
+        validate_decimal_args(args)?;
+    } else if float_types.contains(&type_name) {
+        if let Some(args) = args {
+            let parts = args.split(',').map(str::trim).collect::<Vec<_>>();
+            if parts.len() > 2 {
+                return Err(AppError::invalid_input(
+                    "Floating-point type accepts at most two parameters",
+                ));
+            }
+            for part in parts {
+                let value = part
+                    .parse::<u32>()
+                    .map_err(|_| AppError::invalid_input("Invalid floating-point precision"))?;
+                if value > 255 {
+                    return Err(AppError::invalid_input(
+                        "Floating-point precision is out of range",
+                    ));
+                }
+            }
+        }
+    } else if type_name == "bit" {
+        if let Some(args) = args {
+            let width = args
+                .parse::<u32>()
+                .map_err(|_| AppError::invalid_input("BIT width must be 1..64"))?;
+            if width == 0 || width > 64 {
+                return Err(AppError::invalid_input("BIT width must be 1..64"));
+            }
+        }
+    } else if matches!(type_name, "enum" | "set") {
+        let Some(args) = args else {
+            return Err(AppError::invalid_input(format!(
+                "{type_name} requires at least one member"
+            )));
+        };
+        let members = split_type_enum_members(args)?;
+        if members.is_empty() {
+            return Err(AppError::invalid_input(format!(
+                "{type_name} requires at least one member"
+            )));
+        }
+        for member in members {
+            let unquoted = member.trim();
+            if !(unquoted.starts_with('\'') && unquoted.ends_with('\'') && unquoted.len() >= 2) {
+                return Err(AppError::invalid_input(format!(
+                    "{type_name} members must be quoted strings"
+                )));
+            }
+        }
+    } else if fixed_types.contains(&type_name) {
+        if args.is_some() && !matches!(type_name, "enum" | "set") {
+            return Err(AppError::invalid_input(format!(
+                "{type_name} does not accept parameters"
+            )));
+        }
+    } else {
+        return Err(AppError::invalid_input(format!(
+            "Unsupported MySQL column type '{column_type}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn split_type_enum_members(args: &str) -> AppResult<Vec<String>> {
+    let mut members = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    for character in args.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if in_quote {
+            current.push(character);
+            if character == '\\' {
+                escaped = true;
+            } else if character == '\'' {
+                in_quote = false;
+            }
+        } else if character == '\'' {
+            in_quote = true;
+            current.push(character);
+        } else if character == ',' {
+            let value = current.trim();
+            if value.is_empty() {
+                return Err(AppError::invalid_input("Enum/set contains an empty member"));
+            }
+            members.push(value.to_string());
+            current.clear();
+        } else {
+            current.push(character);
+        }
+    }
+    if in_quote {
+        return Err(AppError::invalid_input(
+            "Enum/set member has an unterminated quote",
+        ));
+    }
+    let value = current.trim();
+    if !value.is_empty() {
+        members.push(value.to_string());
+    }
+    Ok(members)
+}
+
+fn base_mysql_type(column_type: &str) -> String {
+    column_type
+        .trim()
+        .split(|character: char| character.is_whitespace() || character == '(')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn render_column_definition(column: &ColumnDefinition) -> AppResult<String> {
+    validate_object_name(&column.name, "Column name")?;
+    let column_type = validate_mysql_column_type(&column.column_type)?;
+    let base_type = base_mysql_type(&column_type);
+    if column.primary_key && column.nullable {
+        return Err(AppError::invalid_input(format!(
+            "Primary key column '{}' cannot be nullable",
+            column.name
+        )));
     }
     if column.primary_key
         && column.auto_increment
-        && !column_type
-            .to_ascii_lowercase()
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .any(|token| {
-                matches!(
-                    token,
-                    "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
-                )
-            })
+        && !matches!(
+            base_type.as_str(),
+            "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
+        )
     {
         return Err(AppError::invalid_input(
             "Auto-increment columns must use an integer type",
         ));
+    }
+    if column.auto_increment && !column.primary_key && !column.unique {
+        return Err(AppError::invalid_input(format!(
+            "Auto-increment column '{}' must be a key",
+            column.name
+        )));
     }
     let mut parts = vec![quote_ident(&column.name)?, column_type.to_string()];
     if !column.nullable || column.primary_key {
@@ -543,14 +1276,87 @@ fn render_column_definition(column: &ColumnDefinition) -> AppResult<String> {
         if !trimmed.is_empty() {
             let lower = trimmed.to_ascii_lowercase();
             if is_valid_current_timestamp(&lower) {
+                if !matches!(
+                    base_type.as_str(),
+                    "datetime" | "timestamp" | "date" | "time"
+                ) {
+                    return Err(AppError::invalid_input(format!(
+                        "Default CURRENT_TIMESTAMP is incompatible with column type '{base_type}'"
+                    )));
+                }
                 parts.push(format!("DEFAULT {trimmed}"));
             } else if lower == "null" {
+                if !column.nullable {
+                    return Err(AppError::invalid_input(format!(
+                        "NOT NULL column '{}' cannot have a NULL default",
+                        column.name
+                    )));
+                }
                 parts.push("DEFAULT NULL".to_string());
             } else if lower == "true" || lower == "false" {
+                if !matches!(base_type.as_str(), "bool" | "boolean" | "tinyint" | "bit") {
+                    return Err(AppError::invalid_input(format!(
+                        "Boolean default is incompatible with column type '{base_type}'"
+                    )));
+                }
                 parts.push(format!("DEFAULT {}", lower.to_ascii_uppercase()));
+            } else if matches!(base_type.as_str(), "enum" | "set") {
+                parts.push(format!("DEFAULT {}", render_literal_string(trimmed)));
             } else if is_valid_numeric_literal(trimmed) {
+                if matches!(
+                    base_type.as_str(),
+                    "char"
+                        | "varchar"
+                        | "tinytext"
+                        | "text"
+                        | "mediumtext"
+                        | "longtext"
+                        | "binary"
+                        | "varbinary"
+                        | "tinyblob"
+                        | "blob"
+                        | "mediumblob"
+                        | "longblob"
+                        | "date"
+                        | "datetime"
+                        | "timestamp"
+                        | "time"
+                        | "json"
+                        | "enum"
+                        | "set"
+                        | "geometry"
+                        | "point"
+                        | "linestring"
+                        | "polygon"
+                ) {
+                    return Err(AppError::invalid_input(format!(
+                        "Numeric default is incompatible with column type '{base_type}'"
+                    )));
+                }
                 parts.push(format!("DEFAULT {trimmed}"));
             } else {
+                if matches!(
+                    base_type.as_str(),
+                    "tinyint"
+                        | "smallint"
+                        | "mediumint"
+                        | "int"
+                        | "integer"
+                        | "bigint"
+                        | "decimal"
+                        | "dec"
+                        | "numeric"
+                        | "fixed"
+                        | "float"
+                        | "double"
+                        | "real"
+                        | "bit"
+                        | "json"
+                ) {
+                    return Err(AppError::invalid_input(format!(
+                        "String default is incompatible with column type '{base_type}'"
+                    )));
+                }
                 parts.push(format!("DEFAULT {}", render_literal_string(trimmed)));
             }
         }
@@ -703,6 +1509,91 @@ fn render_create_table_sql_for_schema(
         ));
     }
 
+    let mut column_names = HashSet::with_capacity(request.columns.len());
+    for column in &request.columns {
+        validate_object_name(&column.name, "Column name")?;
+        if !column_names.insert(column.name.clone()) {
+            return Err(AppError::invalid_input(format!(
+                "Duplicate column name '{}'",
+                column.name
+            )));
+        }
+    }
+    let mut index_names = HashSet::new();
+    let mut primary_keys = Vec::new();
+    for column in &request.columns {
+        if column.primary_key {
+            primary_keys.push(column.name.clone());
+        }
+    }
+    for index in &request.indexes {
+        validate_object_name(&index.name, "Index name")?;
+        if index.primary || index.name.eq_ignore_ascii_case("PRIMARY") {
+            if !primary_keys.is_empty() {
+                return Err(AppError::invalid_input(
+                    "Primary key is defined both inline and as an index",
+                ));
+            }
+            primary_keys.extend(index.columns.iter().cloned());
+        } else if !index_names.insert(index.name.to_ascii_lowercase()) {
+            return Err(AppError::invalid_input(format!(
+                "Duplicate index name '{}'",
+                index.name
+            )));
+        }
+        if index.columns.is_empty() {
+            return Err(AppError::invalid_input(
+                "Index must contain at least one column",
+            ));
+        }
+        for column in &index.columns {
+            if !column_names.contains(column) {
+                return Err(AppError::invalid_input(format!(
+                    "Index '{}' references unknown column '{}'",
+                    index.name, column
+                )));
+            }
+        }
+    }
+    if !primary_keys.is_empty() {
+        let client_explicit_primary = primary_keys.len()
+            > request
+                .columns
+                .iter()
+                .filter(|column| column.primary_key)
+                .count();
+        if client_explicit_primary {
+            for column in &request.columns {
+                if primary_keys.contains(&column.name) && column.nullable {
+                    return Err(AppError::invalid_input(format!(
+                        "Primary key column '{}' cannot be nullable",
+                        column.name
+                    )));
+                }
+            }
+        }
+    }
+    for fk in &request.foreign_keys {
+        if fk.columns.is_empty() || fk.columns.len() != fk.referenced_columns.len() {
+            return Err(AppError::invalid_input(
+                "Foreign key local and referenced columns must be non-empty and match in length",
+            ));
+        }
+        for column in &fk.columns {
+            if !column_names.contains(column) {
+                return Err(AppError::invalid_input(format!(
+                    "Foreign key references unknown local column '{}'",
+                    column
+                )));
+            }
+        }
+    }
+    let (charset, collation) =
+        validate_charset_collation(request.charset.as_deref(), request.collation.as_deref())?;
+    if let Some(engine) = request.engine.as_deref().filter(|value| !value.is_empty()) {
+        validate_engine_name(engine)?;
+    }
+
     let mut definitions = Vec::with_capacity(
         request.columns.len() + request.indexes.len() + request.foreign_keys.len() + 1,
     );
@@ -746,19 +1637,12 @@ fn render_create_table_sql_for_schema(
     sql.push_str(&definitions.join(",\n  "));
     sql.push_str("\n)");
     if let Some(engine) = request.engine.as_deref().filter(|value| !value.is_empty()) {
-        validate_engine_name(engine)?;
         sql.push_str(&format!(" ENGINE={engine}"));
     }
-    if let Some(charset) = request.charset.as_deref().filter(|value| !value.is_empty()) {
-        validate_charset_name(charset, "Character set")?;
+    if let Some(charset) = charset {
         sql.push_str(&format!(" DEFAULT CHARSET={charset}"));
     }
-    if let Some(collation) = request
-        .collation
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        validate_charset_name(collation, "Collation")?;
+    if let Some(collation) = collation {
         sql.push_str(&format!(" COLLATE={collation}"));
     }
     if let Some(comment) = request.comment.as_deref().filter(|value| !value.is_empty()) {
@@ -771,6 +1655,9 @@ pub async fn create_table_on(
     manager: &ConnectionManager,
     request: CreateTableRequest,
 ) -> AppResult<TableStructure> {
+    manager
+        .ensure_writable(&request.connection_id, "CREATE TABLE")
+        .await?;
     let schema = resolve_schema_from_storage(
         manager,
         &request.connection_id,
@@ -779,8 +1666,8 @@ pub async fn create_table_on(
     )
     .await?;
     validate_object_name(&schema, "Schema name")?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
     let sql = render_create_table_sql_for_schema(&request, Some(&schema))?;
+    let mut conn = manager.get_conn(&request.connection_id).await?;
     use_schema(&mut conn, Some(&schema)).await?;
     conn.query_drop(sql)
         .await
@@ -845,10 +1732,13 @@ fn render_alter_operation(operation: &AlterTableOp) -> AppResult<String> {
             Ok(format!("ENGINE = {engine}"))
         }
         AlterTableOp::SetCharsetCollation { charset, collation } => {
-            validate_charset_name(charset, "Character set")?;
+            let (charset, collation) =
+                validate_charset_collation(Some(charset.as_str()), collation.as_deref())?;
+            let charset = charset.ok_or_else(|| {
+                AppError::invalid_input("SetCharsetCollation requires a character set")
+            })?;
             let mut clause = format!("DEFAULT CHARACTER SET = {charset}");
-            if let Some(collation) = collation.as_deref().filter(|value| !value.is_empty()) {
-                validate_charset_name(collation, "Collation")?;
+            if let Some(collation) = collation {
                 clause.push_str(&format!(" COLLATE = {collation}"));
             }
             Ok(clause)
@@ -856,10 +1746,125 @@ fn render_alter_operation(operation: &AlterTableOp) -> AppResult<String> {
     }
 }
 
+fn validate_alter_operations(
+    current_columns: &HashSet<String>,
+    operations: &[AlterTableOp],
+) -> AppResult<()> {
+    let mut columns = current_columns.clone();
+    let mut rename_table_count = 0usize;
+    for operation in operations {
+        match operation {
+            AlterTableOp::RenameTable { new_name } => {
+                validate_object_name(new_name, "New table name")?;
+                rename_table_count += 1;
+                if rename_table_count > 1 {
+                    return Err(AppError::invalid_input(
+                        "ALTER TABLE supports at most one table rename per request",
+                    ));
+                }
+            }
+            AlterTableOp::AddColumn { column, position } => {
+                validate_object_name(&column.name, "Column name")?;
+                if columns.contains(&column.name) {
+                    return Err(AppError::invalid_input(format!(
+                        "Column '{}' already exists",
+                        column.name
+                    )));
+                }
+                if let Some(ColumnPosition::After { after }) = position {
+                    validate_object_name(after, "Position column name")?;
+                    if after == &column.name || !columns.contains(after) {
+                        return Err(AppError::invalid_input(format!(
+                            "Position column '{after}' does not exist"
+                        )));
+                    }
+                }
+                columns.insert(column.name.clone());
+            }
+            AlterTableOp::ModifyColumn { column } => {
+                validate_object_name(&column.name, "Column name")?;
+                if !columns.contains(&column.name) {
+                    return Err(AppError::invalid_input(format!(
+                        "Column '{}' does not exist",
+                        column.name
+                    )));
+                }
+            }
+            AlterTableOp::DropColumn { name } => {
+                validate_object_name(name, "Column name")?;
+                if !columns.remove(name) {
+                    return Err(AppError::invalid_input(format!(
+                        "Column '{name}' does not exist"
+                    )));
+                }
+            }
+            AlterTableOp::RenameColumn { old_name, new_name } => {
+                validate_object_name(old_name, "Old column name")?;
+                validate_object_name(new_name, "New column name")?;
+                if !columns.remove(old_name) {
+                    return Err(AppError::invalid_input(format!(
+                        "Column '{old_name}' does not exist"
+                    )));
+                }
+                if columns.contains(new_name) {
+                    return Err(AppError::invalid_input(format!(
+                        "Column '{new_name}' already exists"
+                    )));
+                }
+                columns.insert(new_name.clone());
+            }
+            AlterTableOp::AddIndex { index } => {
+                if index.columns.is_empty() {
+                    return Err(AppError::invalid_input(
+                        "Index must contain at least one column",
+                    ));
+                }
+                for column in &index.columns {
+                    if !columns.contains(column) {
+                        return Err(AppError::invalid_input(format!(
+                            "Index '{}' references unknown column '{}'",
+                            index.name, column
+                        )));
+                    }
+                }
+            }
+            AlterTableOp::AddForeignKey { foreign_key } => {
+                if foreign_key.columns.is_empty()
+                    || foreign_key.columns.len() != foreign_key.referenced_columns.len()
+                {
+                    return Err(AppError::invalid_input(
+                        "Foreign key local and referenced columns must match in length",
+                    ));
+                }
+                for column in &foreign_key.columns {
+                    if !columns.contains(column) {
+                        return Err(AppError::invalid_input(format!(
+                            "Foreign key references unknown local column '{}'",
+                            column
+                        )));
+                    }
+                }
+            }
+            AlterTableOp::DropIndex { name } | AlterTableOp::DropForeignKey { name } => {
+                validate_object_name(name, "Constraint name")?;
+            }
+            AlterTableOp::SetComment { .. } => {}
+            AlterTableOp::SetEngine { engine } => validate_engine_name(engine)?,
+            AlterTableOp::SetCharsetCollation { charset, collation } => {
+                let _ = validate_charset_collation(Some(charset.as_str()), collation.as_deref())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn alter_table_on(
     manager: &ConnectionManager,
     request: AlterTableRequest,
 ) -> AppResult<TableStructure> {
+    manager
+        .ensure_writable(&request.connection_id, "ALTER TABLE")
+        .await?;
     validate_object_name(&request.table, "Table name")?;
     if request.operations.is_empty() {
         return Err(AppError::invalid_input(
@@ -874,26 +1879,49 @@ pub async fn alter_table_on(
     )
     .await?;
     validate_object_name(&schema, "Schema name")?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    use_schema(&mut conn, Some(&schema)).await?;
-
-    let mut current_table = request.table.clone();
+    let mut clauses = Vec::with_capacity(request.operations.len());
     for operation in &request.operations {
-        let clause = render_alter_operation(operation)?;
-        let sql = format!("ALTER TABLE {} {clause}", quote_ident(&current_table)?);
-        conn.query_drop(sql)
-            .await
-            .map_err(|error| map_mysql_error(error, "query"))?;
-        if let AlterTableOp::RenameTable { new_name } = operation {
-            current_table = new_name.clone();
-        }
+        clauses.push(render_alter_operation(operation)?);
     }
+    let mut conn = manager.get_conn(&request.connection_id).await?;
+    let existing_columns = table_column_info(&mut conn, &schema, &request.table)
+        .await?
+        .0;
+    if existing_columns.is_empty() {
+        return Err(AppError::not_found(format!(
+            "Table '{}.{}' was not found",
+            schema, request.table
+        )));
+    }
+    validate_alter_operations(&existing_columns.into_iter().collect(), &request.operations)?;
+    use_schema(&mut conn, Some(&schema)).await?;
+    let sql = format!(
+        "ALTER TABLE {}.{} {}",
+        quote_ident(&schema)?,
+        quote_ident(&request.table)?,
+        clauses.join(", ")
+    );
+    conn.query_drop(sql)
+        .await
+        .map_err(|error| map_mysql_error(error, "query"))?;
+    let current_table = request
+        .operations
+        .iter()
+        .rev()
+        .find_map(|operation| match operation {
+            AlterTableOp::RenameTable { new_name } => Some(new_name.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| request.table.clone());
 
     let structure = get_table_structure_with_conn(&mut conn, &schema, &current_table).await?;
     Ok(structure)
 }
 
 pub async fn drop_table_on(manager: &ConnectionManager, request: TableRefRequest) -> AppResult<()> {
+    manager
+        .ensure_writable(&request.connection_id, "DROP TABLE")
+        .await?;
     validate_object_name(&request.schema, "Schema name")?;
     validate_object_name(&request.table, "Table name")?;
     let mut conn = manager.get_conn(&request.connection_id).await?;
@@ -1012,44 +2040,66 @@ pub async fn fetch_table_data_on(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    if let Some(clause) = where_clause {
+        validate_where_predicate(clause)?;
+    }
     let where_sql = where_clause
         .map(|clause| format!(" WHERE {clause}"))
         .unwrap_or_default();
 
     let count_sql = format!("SELECT COUNT(*) AS TOTAL FROM {qualified}{where_sql}");
-    let total_rows = conn
-        .query_first::<u64, _>(count_sql)
+    // Run count and page against one consistent read-only snapshot so the
+    // returned page cannot disagree with the total during concurrent writes.
+    conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
         .await
         .map_err(|error| map_mysql_error(error, "query"))?;
+    let snapshot_result = async {
+        let total_rows = conn
+            .query_first::<u64, _>(count_sql)
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?;
 
-    let order_sql = if order_parts.is_empty() {
-        String::new()
-    } else {
-        format!(" ORDER BY {}", order_parts.join(", "))
+        let order_sql = if order_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ORDER BY {}", order_parts.join(", "))
+        };
+        let select_sql =
+            format!("SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT ? OFFSET ?");
+
+        let mut result = conn
+            .exec_iter(select_sql, (page_size as u64, offset))
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?;
+        let wire_columns = result
+            .columns()
+            .map(|slice| slice.to_vec())
+            .unwrap_or_default();
+        let query_columns = wire_columns
+            .iter()
+            .map(query_column_from_column)
+            .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        while let Some(row) = result
+            .next()
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?
+        {
+            rows.push(decode_row(&row));
+        }
+        let _ = result.drop_result().await;
+        Ok::<_, AppError>((total_rows, query_columns, rows))
     };
-    let select_sql = format!("SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT ? OFFSET ?");
-
-    let mut result = conn
-        .exec_iter(select_sql, (page_size as u64, offset))
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let wire_columns = result
-        .columns()
-        .map(|slice| slice.to_vec())
-        .unwrap_or_default();
-    let query_columns = wire_columns
-        .iter()
-        .map(query_column_from_column)
-        .collect::<Vec<_>>();
-    let mut rows = Vec::new();
-    while let Some(row) = result
-        .next()
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?
-    {
-        rows.push(decode_row(&row));
-    }
-    let _ = result.drop_result().await;
+    let (total_rows, query_columns, rows) = match snapshot_result.await {
+        Ok(values) => {
+            let _ = conn.query_drop("COMMIT").await;
+            values
+        }
+        Err(error) => {
+            let _ = conn.query_drop("ROLLBACK").await;
+            return Err(error);
+        }
+    };
 
     Ok(TableDataResponse {
         columns: query_columns,
@@ -1089,6 +2139,13 @@ fn validate_mutation_columns(
     Ok(())
 }
 
+fn validate_preview_cells(values: &BTreeMap<String, CellValue>) -> AppResult<()> {
+    for cell in values.values() {
+        let _ = try_format_sql_literal(cell)?;
+    }
+    Ok(())
+}
+
 fn build_insert_mutation(
     table_sql: &str,
     values: &BTreeMap<String, CellValue>,
@@ -1099,6 +2156,7 @@ fn build_insert_mutation(
         return Err(AppError::invalid_input("Insert mutation cannot be empty"));
     }
     validate_mutation_columns(values, valid_columns, "Insert")?;
+    validate_preview_cells(values)?;
     let mut column_names = Vec::with_capacity(values.len());
     let mut placeholders = Vec::with_capacity(values.len());
     let mut preview_values = Vec::with_capacity(values.len());
@@ -1106,7 +2164,7 @@ fn build_insert_mutation(
     for (column, cell) in values {
         column_names.push(quote_ident(column)?);
         placeholders.push("?");
-        preview_values.push(format_sql_literal(cell));
+        preview_values.push(try_format_sql_literal(cell)?);
         params.push(encode_cell(cell)?);
     }
     let sql = format!(
@@ -1133,6 +2191,7 @@ fn build_insert_mutation(
 fn build_key_where(
     primary_key: &BTreeMap<String, CellValue>,
     valid_columns: &[String],
+    required_primary_key: &[String],
     context: &str,
 ) -> AppResult<(String, Vec<Value>, String)> {
     if primary_key.is_empty() {
@@ -1141,19 +2200,38 @@ fn build_key_where(
         )));
     }
     validate_mutation_columns(primary_key, valid_columns, context)?;
+    if required_primary_key.is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "Cannot {context} row: table has no primary key"
+        )));
+    }
+    if primary_key.len() != required_primary_key.len()
+        || required_primary_key
+            .iter()
+            .any(|column| !primary_key.contains_key(column))
+    {
+        let expected = required_primary_key.join(", ");
+        return Err(AppError::invalid_input(format!(
+            "Cannot {context} row: primaryKey must contain exactly the table primary key columns ({expected})"
+        )));
+    }
     let mut clauses = Vec::with_capacity(primary_key.len());
     let mut preview_clauses = Vec::with_capacity(primary_key.len());
     let mut params = Vec::with_capacity(primary_key.len());
-    for (column, cell) in primary_key {
+    for column in required_primary_key {
+        let cell = primary_key
+            .get(column)
+            .ok_or_else(|| AppError::invalid_input("Missing primary key column"))?;
         let quoted = quote_ident(column)?;
         match cell {
             CellValue::Null => {
-                clauses.push(format!("{quoted} IS NULL"));
-                preview_clauses.push(format!("{quoted} IS NULL"));
+                return Err(AppError::invalid_input(format!(
+                    "Cannot {context} row: primary key column '{column}' cannot be NULL"
+                )));
             }
             _ => {
                 clauses.push(format!("{quoted} = ?"));
-                preview_clauses.push(format!("{quoted} = {}", format_sql_literal(cell)));
+                preview_clauses.push(format!("{quoted} = {}", try_format_sql_literal(cell)?));
                 params.push(encode_cell(cell)?);
             }
         }
@@ -1166,14 +2244,27 @@ fn build_update_mutation(
     primary_key: &BTreeMap<String, CellValue>,
     changes: &BTreeMap<String, CellValue>,
     valid_columns: &[String],
+    required_primary_key: &[String],
     preview_only: bool,
 ) -> AppResult<BuiltMutation> {
     if changes.is_empty() {
         return Err(AppError::invalid_input("Update mutation has no changes"));
     }
     validate_mutation_columns(changes, valid_columns, "Update")?;
+    validate_preview_cells(changes)?;
+    if changes
+        .iter()
+        .all(|(column, value)| primary_key.get(column) == Some(value))
+        && changes
+            .keys()
+            .all(|column| required_primary_key.contains(column))
+    {
+        return Err(AppError::invalid_input(
+            "Update mutation does not change any values",
+        ));
+    }
     let (where_sql, where_params, preview_where) =
-        build_key_where(primary_key, valid_columns, "update")?;
+        build_key_where(primary_key, valid_columns, required_primary_key, "update")?;
 
     let mut assignments = Vec::with_capacity(changes.len());
     let mut preview_assignments = Vec::with_capacity(changes.len());
@@ -1181,7 +2272,7 @@ fn build_update_mutation(
     for (column, cell) in changes {
         let quoted = quote_ident(column)?;
         assignments.push(format!("{quoted} = ?"));
-        preview_assignments.push(format!("{quoted} = {}", format_sql_literal(cell)));
+        preview_assignments.push(format!("{quoted} = {}", try_format_sql_literal(cell)?));
         params.push(encode_cell(cell)?);
     }
     params.extend(where_params);
@@ -1211,9 +2302,11 @@ fn build_delete_mutation(
     table_sql: &str,
     primary_key: &BTreeMap<String, CellValue>,
     valid_columns: &[String],
+    required_primary_key: &[String],
     preview_only: bool,
 ) -> AppResult<BuiltMutation> {
-    let (where_sql, params, preview_where) = build_key_where(primary_key, valid_columns, "delete")?;
+    let (where_sql, params, preview_where) =
+        build_key_where(primary_key, valid_columns, required_primary_key, "delete")?;
     if preview_only {
         Ok(BuiltMutation::Preview {
             sql: format!("DELETE FROM {table_sql} WHERE {preview_where}"),
@@ -1231,6 +2324,7 @@ async fn build_mutations(
     request: &ApplyChangesRequest,
     table_sql: &str,
     valid_columns: &[String],
+    required_primary_key: &[String],
 ) -> AppResult<Vec<BuiltMutation>> {
     if request.mutations.is_empty() {
         return Err(AppError::invalid_input(
@@ -1251,11 +2345,16 @@ async fn build_mutations(
                 primary_key,
                 changes,
                 valid_columns,
+                required_primary_key,
                 request.preview_only,
             )?,
-            RowMutation::Delete { primary_key } => {
-                build_delete_mutation(table_sql, primary_key, valid_columns, request.preview_only)?
-            }
+            RowMutation::Delete { primary_key } => build_delete_mutation(
+                table_sql,
+                primary_key,
+                valid_columns,
+                required_primary_key,
+                request.preview_only,
+            )?,
         };
         built.push(item);
     }
@@ -1266,6 +2365,9 @@ pub async fn apply_table_changes_on(
     manager: &ConnectionManager,
     request: ApplyChangesRequest,
 ) -> AppResult<ApplyChangesResponse> {
+    manager
+        .ensure_writable(&request.connection_id, "Table changes")
+        .await?;
     validate_object_name(&request.table, "Table name")?;
     if let Some(schema) = request
         .schema
@@ -1284,17 +2386,33 @@ pub async fn apply_table_changes_on(
         });
     }
     if request.preview_only {
-        let schema = request
-            .schema
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("current_schema");
-        let table_sql = format!("{}.{}", quote_ident(schema)?, quote_ident(&request.table)?);
-        let statements = build_mutation_previews_for_schema(&table_sql, None, &request.mutations)?;
+        let mut conn = manager.get_conn(&request.connection_id).await?;
+        let schema = resolve_schema_from_storage(
+            manager,
+            &request.connection_id,
+            request.schema.as_deref(),
+            "table changes",
+        )
+        .await?;
+        validate_object_name(&schema, "Schema name")?;
+        let (columns, primary_keys) = table_column_info(&mut conn, &schema, &request.table).await?;
+        if columns.is_empty() {
+            return Err(AppError::not_found(format!(
+                "Table '{}.{}' was not found",
+                schema, request.table
+            )));
+        }
+        let table_sql = format!("{}.{}", quote_ident(&schema)?, quote_ident(&request.table)?);
+        let built = build_mutations(&request, &table_sql, &columns, &primary_keys).await?;
         return Ok(ApplyChangesResponse {
             preview_only: true,
-            statements,
+            statements: built
+                .into_iter()
+                .map(|item| match item {
+                    BuiltMutation::Preview { sql }
+                    | BuiltMutation::Execute { preview: sql, .. } => sql,
+                })
+                .collect(),
             applied: false,
             affected_rows: 0,
             execution_time_ms: 0,
@@ -1310,7 +2428,7 @@ pub async fn apply_table_changes_on(
     )
     .await?;
     validate_object_name(&schema, "Schema name")?;
-    let (columns, _primary_keys) = table_column_info(&mut conn, &schema, &request.table).await?;
+    let (columns, primary_keys) = table_column_info(&mut conn, &schema, &request.table).await?;
     if columns.is_empty() {
         return Err(AppError::not_found(format!(
             "Table '{}.{}' was not found",
@@ -1319,7 +2437,7 @@ pub async fn apply_table_changes_on(
     }
 
     let table_sql = format!("{}.{}", quote_ident(&schema)?, quote_ident(&request.table)?);
-    let built = build_mutations(&request, &table_sql, &columns).await?;
+    let built = build_mutations(&request, &table_sql, &columns, &primary_keys).await?;
 
     let started = Instant::now();
     conn.query_drop("START TRANSACTION")
@@ -1372,32 +2490,48 @@ pub fn build_mutation_previews(
     table_schema: &str,
     table: &str,
     valid_columns: &[String],
+    primary_key_columns: &[String],
     mutations: &[RowMutation],
 ) -> AppResult<Vec<String>> {
     let table_sql = format!("{}.{}", quote_ident(table_schema)?, quote_ident(table)?);
-    build_mutation_previews_for_schema(&table_sql, Some(valid_columns), mutations)
+    build_mutation_previews_with_primary_key(
+        &table_sql,
+        valid_columns,
+        primary_key_columns,
+        mutations,
+    )
 }
 
-fn build_mutation_previews_for_schema(
+fn build_mutation_previews_with_primary_key(
     table_sql: &str,
-    valid_columns: Option<&[String]>,
+    valid_columns: &[String],
+    primary_key_columns: &[String],
     mutations: &[RowMutation],
 ) -> AppResult<Vec<String>> {
-    let synthetic_columns = collect_mutation_columns(mutations);
-    let allowed_columns = valid_columns.unwrap_or(&synthetic_columns);
     let mut output = Vec::with_capacity(mutations.len());
     for mutation in mutations {
         let built = match mutation {
             RowMutation::Insert { values } => {
-                build_insert_mutation(table_sql, values, allowed_columns, true)?
+                build_insert_mutation(table_sql, values, valid_columns, true)?
             }
             RowMutation::Update {
                 primary_key,
                 changes,
-            } => build_update_mutation(table_sql, primary_key, changes, allowed_columns, true)?,
-            RowMutation::Delete { primary_key } => {
-                build_delete_mutation(table_sql, primary_key, allowed_columns, true)?
-            }
+            } => build_update_mutation(
+                table_sql,
+                primary_key,
+                changes,
+                valid_columns,
+                primary_key_columns,
+                true,
+            )?,
+            RowMutation::Delete { primary_key } => build_delete_mutation(
+                table_sql,
+                primary_key,
+                valid_columns,
+                primary_key_columns,
+                true,
+            )?,
         };
         output.push(match built {
             BuiltMutation::Preview { sql } => sql,
@@ -1405,38 +2539,6 @@ fn build_mutation_previews_for_schema(
         });
     }
     Ok(output)
-}
-
-fn collect_mutation_columns(mutations: &[RowMutation]) -> Vec<String> {
-    let mut columns = Vec::new();
-    let mut push = |name: &String| {
-        if !columns.iter().any(|existing| existing == name) {
-            columns.push(name.clone());
-        }
-    };
-    for mutation in mutations {
-        match mutation {
-            RowMutation::Insert { values } => {
-                for name in values.keys() {
-                    push(name);
-                }
-            }
-            RowMutation::Update {
-                primary_key,
-                changes,
-            } => {
-                for name in primary_key.keys().chain(changes.keys()) {
-                    push(name);
-                }
-            }
-            RowMutation::Delete { primary_key } => {
-                for name in primary_key.keys() {
-                    push(name);
-                }
-            }
-        }
-    }
-    columns
 }
 
 #[cfg(test)]
@@ -1485,6 +2587,7 @@ mod tests {
             "app",
             "users",
             &cols(),
+            &["id".to_string()],
             &[
                 RowMutation::Insert { values: insert },
                 RowMutation::Update {
@@ -1510,17 +2613,18 @@ mod tests {
     }
 
     #[test]
-    fn renders_null_in_where_clauses_as_is_null() {
+    fn rejects_null_as_primary_key_value() {
         let mut key = BTreeMap::new();
         key.insert("id".to_string(), CellValue::Null);
-        let previews = build_mutation_previews(
+        let error = build_mutation_previews(
             "app",
             "users",
             &cols(),
+            &["id".to_string()],
             &[RowMutation::Delete { primary_key: key }],
         )
-        .expect("preview should build");
-        assert_eq!(previews[0], "DELETE FROM `app`.`users` WHERE `id` IS NULL");
+        .expect_err("NULL primary key must be rejected");
+        assert!(error.message().contains("cannot be NULL"));
     }
 
     #[test]
@@ -1534,8 +2638,15 @@ mod tests {
         );
         let mut changes = BTreeMap::new();
         changes.insert("name".to_string(), cell("new name"));
-        let built = build_update_mutation("`app`.`users`", &key, &changes, &cols(), false)
-            .expect("mutation should build");
+        let built = build_update_mutation(
+            "`app`.`users`",
+            &key,
+            &changes,
+            &cols(),
+            &["id".to_string()],
+            false,
+        )
+        .expect("mutation should build");
         match built {
             BuiltMutation::Execute {
                 sql,
@@ -1556,7 +2667,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_only_mutations_validate_without_database_access() {
+    fn preview_only_mutations_require_a_live_table_primary_key() {
         let mut key = BTreeMap::new();
         key.insert(
             "id".to_string(),
@@ -1584,28 +2695,10 @@ mod tests {
             .expect("storage"),
             std::sync::Arc::new(crate::connection::ActiveQueryRegistry::new()),
         );
-        let response = runtime
-            .block_on(apply_table_changes_on(&manager, request))
-            .expect("preview should not need a connection");
-        assert_eq!(response.statements.len(), 2);
-        assert!(response.preview_only);
-
-        let mut changes = BTreeMap::new();
-        changes.insert("name".to_string(), cell("Bob"));
-        let invalid_request = ApplyChangesRequest {
-            connection_id: "missing-connection".to_string(),
-            schema: Some("app".to_string()),
-            table: "users".to_string(),
-            mutations: vec![RowMutation::Update {
-                primary_key: BTreeMap::new(),
-                changes,
-            }],
-            preview_only: true,
-        };
         let error = runtime
-            .block_on(apply_table_changes_on(&manager, invalid_request))
-            .expect_err("empty primary key must be rejected");
-        assert!(error.message().contains("primary key"));
+            .block_on(apply_table_changes_on(&manager, request))
+            .expect_err("preview must validate against the live table primary key");
+        assert!(matches!(error, AppError::NotFound(_)));
     }
 
     #[test]
@@ -1616,6 +2709,7 @@ mod tests {
             "app",
             "users",
             &cols(),
+            &["id".to_string()],
             &[RowMutation::Update {
                 primary_key: BTreeMap::new(),
                 changes,
@@ -1626,6 +2720,7 @@ mod tests {
             "app",
             "users",
             &cols(),
+            &["id".to_string()],
             &[RowMutation::Delete {
                 primary_key: BTreeMap::new(),
             }],
@@ -1641,6 +2736,7 @@ mod tests {
             "app",
             "users",
             &cols(),
+            &["id".to_string()],
             &[RowMutation::Insert { values: insert }]
         )
         .is_err());
@@ -1690,8 +2786,8 @@ mod tests {
         column.default_value = Some("O'Reilly".to_string());
         column.comment = Some("it's a 'comment'".to_string());
         let rendered = render_column_definition(&column).expect("valid column");
-        assert!(rendered.contains("DEFAULT 'O\\'Reilly'"));
-        assert!(rendered.contains("COMMENT 'it\\'s a \\'comment\\''"));
+        assert!(rendered.contains("DEFAULT 'O''Reilly'"));
+        assert!(rendered.contains("COMMENT 'it''s a ''comment'''"));
     }
 
     #[test]
@@ -1839,5 +2935,417 @@ mod tests {
         assert!(rendered
             .iter()
             .any(|sql| sql.contains("FOREIGN KEY (`id`) REFERENCES `app`.`parents` (`id`)")));
+    }
+
+    #[test]
+    fn generates_charset_specific_collations_and_validates_pairings() {
+        assert_eq!(
+            default_collation_for_charset("utf8mb4"),
+            Some("utf8mb4_0900_ai_ci")
+        );
+        assert_eq!(
+            default_collation_for_charset("utf8mb3"),
+            Some("utf8mb3_general_ci")
+        );
+        assert_eq!(
+            default_collation_for_charset("utf8"),
+            Some("utf8mb3_general_ci")
+        );
+        assert_eq!(
+            default_collation_for_charset("latin1"),
+            Some("latin1_swedish_ci")
+        );
+        assert_eq!(
+            default_collation_for_charset("ascii"),
+            Some("ascii_general_ci")
+        );
+
+        assert_eq!(
+            validate_charset_collation(Some("utf8mb3"), Some("utf8mb3_general_ci")).ok(),
+            Some((
+                Some("utf8mb3".to_string()),
+                Some("utf8mb3_general_ci".to_string())
+            ))
+        );
+        assert_eq!(
+            validate_charset_collation(Some("utf8"), Some("utf8_general_ci")).ok(),
+            Some((
+                Some("utf8mb3".to_string()),
+                Some("utf8_general_ci".to_string())
+            ))
+        );
+        assert_eq!(
+            validate_charset_collation(Some("latin1"), Some("latin1_swedish_ci")).ok(),
+            Some((
+                Some("latin1".to_string()),
+                Some("latin1_swedish_ci".to_string())
+            ))
+        );
+        assert_eq!(
+            validate_charset_collation(Some("ascii"), Some("ascii_general_ci")).ok(),
+            Some((
+                Some("ascii".to_string()),
+                Some("ascii_general_ci".to_string())
+            ))
+        );
+        // Mismatched charsets/collations are rejected before DDL is sent.
+        assert!(validate_charset_collation(Some("latin1"), Some("utf8mb4_0900_ai_ci")).is_err());
+        assert!(validate_charset_collation(Some("utf8mb4"), Some("latin1_swedish_ci")).is_err());
+        assert!(
+            validate_charset_collation(Some("utf8mb4"), Some("utf8mb4_not_a_collation_0900"))
+                .is_err()
+        );
+        assert!(validate_charset_collation(Some("utf8mb4"), Some("utf8mb4_unicode_ci")).is_ok());
+        assert!(validate_charset_collation(Some("utf8mb3"), Some("utf8_general_ci")).is_ok());
+        assert!(validate_charset_collation(Some("unknown_charset"), None).is_err());
+        assert!(validate_charset_collation(None, Some("latin1_swedish_ci")).is_ok());
+    }
+
+    #[test]
+    fn accepts_legitimate_mysql8_type_grammar_and_rejects_bad_params() {
+        for valid in [
+            "TINYINT",
+            "INT UNSIGNED",
+            "BIGINT UNSIGNED ZEROFILL",
+            "BIGINT(20) UNSIGNED",
+            "SMALLINT SIGNED",
+            "MEDIUMINT",
+            "DECIMAL(65,30)",
+            "DECIMAL(10,0)",
+            "NUMERIC(12,4)",
+            "FLOAT(24)",
+            "DOUBLE PRECISION",
+            "DOUBLE(10,2)",
+            "REAL",
+            "BIT(64)",
+            "BIT",
+            "BOOL",
+            "BOOLEAN",
+            "CHARACTER VARYING(32)",
+            "CHAR(1)",
+            "NATIONAL CHAR(4)",
+            "NATIONAL VARCHAR(16)",
+            "VARCHAR(255)",
+            "BINARY(16)",
+            "VARBINARY(64)",
+            "TINYBLOB",
+            "BLOB",
+            "MEDIUMBLOB",
+            "LONGBLOB",
+            "TINYTEXT",
+            "TEXT",
+            "MEDIUMTEXT",
+            "LONGTEXT",
+            "ENUM('a','b')",
+            "ENUM('it''s','x')",
+            "SET('a','b','c')",
+            "DATE",
+            "DATETIME(6)",
+            "TIMESTAMP",
+            "TIMESTAMP(3)",
+            "TIME(6)",
+            "YEAR",
+            "JSON",
+            "GEOMETRY",
+            "POINT",
+            "LINESTRING",
+            "POLYGON",
+            "MULTIPOINT",
+            "MULTILINESTRING",
+            "MULTIPOLYGON",
+            "GEOMETRYCOLLECTION",
+        ] {
+            assert!(
+                validate_mysql_column_type(valid).is_ok(),
+                "expected valid MySQL 8 type: {valid}"
+            );
+        }
+        for invalid in [
+            "",
+            "NOT_A_TYPE",
+            "VARCHAR",
+            "VARCHAR(0)",
+            "VARCHAR(70000)",
+            "CHAR(-1)",
+            "DECIMAL(0,0)",
+            "DECIMAL(10,11)",
+            "DECIMAL(66,0)",
+            "BIT(65)",
+            "BIT(0)",
+            "DATETIME(7)",
+            "DATE(2)",
+            "YEAR(4)",
+            "ENUM",
+            "ENUM(a,b)",
+            "SET()",
+            "INT(256)",
+            "INT UNSIGNED SIGNED",
+            "INT UNSIGNED UNSIGNED",
+            "TEXT(10)",
+            "JSON(10)",
+            "VARCHAR(10) COLLATE utf8mb4_bin",
+            "VARCHAR(10); DROP TABLE users",
+            "FLOAT(256)",
+            "TINYINT UNSAFE",
+        ] {
+            assert!(
+                validate_mysql_column_type(invalid).is_err(),
+                "expected invalid MySQL type: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_column_definition_cross_field_invariants() {
+        let base = ColumnDefinition {
+            name: "col".to_string(),
+            column_type: "INT".to_string(),
+            nullable: true,
+            default_value: None,
+            auto_increment: false,
+            primary_key: false,
+            unique: false,
+            comment: None,
+        };
+        let mut nullable_pk = base.clone();
+        nullable_pk.primary_key = true;
+        nullable_pk.nullable = true;
+        assert!(render_column_definition(&nullable_pk).is_err());
+
+        let mut auto_inc_non_integer = base.clone();
+        auto_inc_non_integer.column_type = "VARCHAR(20)".to_string();
+        auto_inc_non_integer.primary_key = true;
+        auto_inc_non_integer.nullable = false;
+        auto_inc_non_integer.auto_increment = true;
+        assert!(render_column_definition(&auto_inc_non_integer).is_err());
+
+        let mut auto_inc_not_key = base.clone();
+        auto_inc_not_key.auto_increment = true;
+        assert!(render_column_definition(&auto_inc_not_key).is_err());
+
+        let mut bad_default = base.clone();
+        bad_default.column_type = "INT".to_string();
+        bad_default.default_value = Some("not-a-number".to_string());
+        assert!(render_column_definition(&bad_default).is_err());
+
+        let mut bad_timestamp_default = base.clone();
+        bad_timestamp_default.column_type = "VARCHAR(20)".to_string();
+        bad_timestamp_default.default_value = Some("CURRENT_TIMESTAMP".to_string());
+        assert!(render_column_definition(&bad_timestamp_default).is_err());
+
+        let mut null_default_not_null = base.clone();
+        null_default_not_null.nullable = false;
+        null_default_not_null.default_value = Some("NULL".to_string());
+        assert!(render_column_definition(&null_default_not_null).is_err());
+
+        // Valid combinations render.
+        let mut valid = base.clone();
+        valid.nullable = false;
+        valid.primary_key = true;
+        valid.auto_increment = true;
+        valid.column_type = "BIGINT UNSIGNED".to_string();
+        let rendered = render_column_definition(&valid).expect("valid identity column");
+        assert!(rendered.contains("BIGINT UNSIGNED NOT NULL AUTO_INCREMENT"));
+    }
+
+    #[test]
+    fn create_table_rejects_duplicate_columns_unknown_index_columns_and_duplicate_indexes() {
+        let columns = vec![
+            ColumnDefinition {
+                name: "id".to_string(),
+                column_type: "INT".to_string(),
+                nullable: false,
+                default_value: None,
+                auto_increment: false,
+                primary_key: true,
+                unique: false,
+                comment: None,
+            },
+            ColumnDefinition {
+                name: "name".to_string(),
+                column_type: "VARCHAR(20)".to_string(),
+                nullable: true,
+                default_value: None,
+                auto_increment: false,
+                primary_key: false,
+                unique: false,
+                comment: None,
+            },
+        ];
+        let base = CreateTableRequest {
+            connection_id: "c".to_string(),
+            schema: Some("app".to_string()),
+            table: "t".to_string(),
+            columns: columns.clone(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            engine: Some("InnoDB".to_string()),
+            charset: Some("utf8mb4".to_string()),
+            collation: None,
+            comment: None,
+        };
+        assert!(render_create_table_sql(&base).is_ok());
+
+        let mut duplicate_columns = base.clone();
+        duplicate_columns.columns.push(columns[0].clone());
+        assert!(render_create_table_sql(&duplicate_columns).is_err());
+
+        let mut unknown_index = base.clone();
+        unknown_index.indexes.push(IndexSchema {
+            name: "idx_missing".to_string(),
+            columns: vec!["missing".to_string()],
+            unique: false,
+            primary: false,
+            index_type: "BTREE".to_string(),
+            cardinality: None,
+            comment: None,
+        });
+        assert!(render_create_table_sql(&unknown_index).is_err());
+
+        let mut duplicate_indexes = base.clone();
+        let index = IndexSchema {
+            name: "idx_name".to_string(),
+            columns: vec!["name".to_string()],
+            unique: false,
+            primary: false,
+            index_type: "BTREE".to_string(),
+            cardinality: None,
+            comment: None,
+        };
+        duplicate_indexes.indexes = vec![index.clone(), index];
+        assert!(render_create_table_sql(&duplicate_indexes).is_err());
+
+        let mut bad_collation = base.clone();
+        bad_collation.collation = Some("latin1_swedish_ci".to_string());
+        assert!(render_create_table_sql(&bad_collation).is_err());
+
+        let mut unknown_fk_column = base.clone();
+        unknown_fk_column.foreign_keys.push(ForeignKeyDefinition {
+            name: Some("fk_x".to_string()),
+            columns: vec!["missing".to_string()],
+            referenced_schema: Some("app".to_string()),
+            referenced_table: "other".to_string(),
+            referenced_columns: vec!["id".to_string()],
+            on_update: Some("CASCADE".to_string()),
+            on_delete: Some("RESTRICT".to_string()),
+        });
+        assert!(render_create_table_sql(&unknown_fk_column).is_err());
+    }
+
+    #[test]
+    fn primary_key_unit_validation_covers_composite_and_no_pk_tables() {
+        let columns = vec!["a".to_string(), "b".to_string(), "val".to_string()];
+        let pk = vec!["a".to_string(), "b".to_string()];
+        let key = |pairs: &[(&str, &str)]| -> BTreeMap<String, CellValue> {
+            pairs
+                .iter()
+                .map(|(column, value)| {
+                    (
+                        (*column).to_string(),
+                        CellValue::Number {
+                            value: (*value).to_string(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        let delete = |primary_key: BTreeMap<String, CellValue>| {
+            build_mutation_previews(
+                "app",
+                "pairs",
+                &columns,
+                &pk,
+                &[RowMutation::Delete { primary_key }],
+            )
+        };
+        assert!(delete(BTreeMap::new()).is_err(), "empty key rejected");
+        assert!(delete(key(&[("a", "1")])).is_err(), "partial key rejected");
+        assert!(
+            delete(key(&[("a", "1"), ("b", "1"), ("val", "x")])).is_err(),
+            "extra key rejected"
+        );
+        assert!(
+            delete(key(&[("a", "1"), ("wrong", "1")])).is_err(),
+            "wrong key rejected"
+        );
+        let mut null_key = key(&[("a", "1"), ("b", "1")]);
+        null_key.insert("b".to_string(), CellValue::Null);
+        assert!(delete(null_key).is_err(), "NULL key rejected");
+
+        let full = delete(key(&[("b", "2"), ("a", "1")])).expect("full key allowed");
+        assert_eq!(
+            full[0],
+            "DELETE FROM `app`.`pairs` WHERE `a` = 1 AND `b` = 2"
+        );
+
+        // Table without a primary key rejects every update/delete.
+        let no_pk_delete = build_mutation_previews(
+            "app",
+            "no_pk",
+            &columns,
+            &[],
+            &[RowMutation::Delete {
+                primary_key: key(&[("a", "1")]),
+            }],
+        );
+        assert!(no_pk_delete.is_err());
+    }
+
+    #[test]
+    fn prevalidates_all_alter_operations_before_any_ddl_runs() {
+        let existing = HashSet::from(["a".to_string(), "b".to_string()]);
+        let bad = vec![
+            AlterTableOp::RenameColumn {
+                old_name: "a".to_string(),
+                new_name: "a2".to_string(),
+            },
+            AlterTableOp::AddColumn {
+                column: ColumnDefinition {
+                    name: "broken".to_string(),
+                    column_type: "NOT_A_REAL_TYPE".to_string(),
+                    nullable: true,
+                    default_value: None,
+                    auto_increment: false,
+                    primary_key: false,
+                    unique: false,
+                    comment: None,
+                },
+                position: None,
+            },
+        ];
+        // Rendering the second clause fails before any SQL is executed.
+        assert!(bad
+            .iter()
+            .map(render_alter_operation)
+            .collect::<AppResult<Vec<_>>>()
+            .is_err());
+
+        let index_on_dropped = vec![
+            AlterTableOp::DropColumn {
+                name: "b".to_string(),
+            },
+            AlterTableOp::AddIndex {
+                index: IndexSchema {
+                    name: "idx_b".to_string(),
+                    columns: vec!["b".to_string()],
+                    unique: false,
+                    primary: false,
+                    index_type: "BTREE".to_string(),
+                    cardinality: None,
+                    comment: None,
+                },
+            },
+        ];
+        assert!(validate_alter_operations(&existing, &index_on_dropped).is_err());
+
+        let two_renames = vec![
+            AlterTableOp::RenameTable {
+                new_name: "one".to_string(),
+            },
+            AlterTableOp::RenameTable {
+                new_name: "two".to_string(),
+            },
+        ];
+        assert!(validate_alter_operations(&existing, &two_renames).is_err());
     }
 }

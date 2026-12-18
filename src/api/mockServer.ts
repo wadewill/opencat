@@ -28,8 +28,8 @@ import type {
   TableStructure,
   ViewInfo,
 } from "../types/ipc";
-import { cellKey, quoteIdent, sqlLiteral } from "../lib/utils";
-import { splitSqlStatements } from "../lib/sql";
+import { cellKey, defaultCollationForCharset, quoteIdent, sqlLiteral, validateHexInput } from "../lib/utils";
+import { isReadOnlySql, splitSqlStatements } from "../lib/sql";
 
 type MockRow = Record<string, CellValue>;
 
@@ -61,6 +61,16 @@ interface MockDatabase {
   tables: Map<string, MockTable>;
   views: Map<string, MockView>;
   routines: { schema: string; name: string; kind: "procedure" | "function"; returnType?: string | null; comment?: string | null }[];
+}
+
+const mockFileSystem = new Map<string, string>();
+
+export function resetMockFileSystem(): void {
+  mockFileSystem.clear();
+}
+
+export function mockFileContent(path: string): string | undefined {
+  return mockFileSystem.get(path);
 }
 
 const text = (value: string): CellValue => ({ kind: "text", value });
@@ -744,7 +754,10 @@ function matchesWhere(row: MockRow, whereClause: string | null | undefined): boo
 function fetchTableData(request: TableDataRequest): TableDataResponse {
   const started = performance.now();
   const table = findTable(request.schema ?? "opencat_demo", request.table);
-  const filters = [request.whereClause?.trim()].filter(Boolean).join(" AND ");
+  const filters = request.whereClause?.trim();
+  if (filters && /;|--|\/\*|\*\/|\binto\s+(?:outfile|dumpfile)\b|\b(?:insert|update|delete|drop|alter|create|truncate|replace|grant|revoke|call|load_file)\b/i.test(filters)) {
+    error("INVALID_INPUT", "WHERE 条件包含不安全的片段");
+  }
   let rows = table.rows.filter((row) => matchesWhere(row, filters));
   const sorts = request.sorts ?? [];
   if (sorts.length > 0) {
@@ -782,23 +795,54 @@ function ensureBenchmarkRows(table: MockTable): void {
 function mutationStatements(table: MockTable, mutations: RowMutation[]): string[] {
   const statements: string[] = [];
   const qualified = `${quoteIdent(table.schema)}.${quoteIdent(table.name)}`;
+  const pkColumns = primaryKeyColumns(table);
+  const columnNames = new Set(table.columns.map((column) => column.name));
+  const validateValues = (values: Record<string, CellValue>): void => {
+    for (const [key, value] of Object.entries(values)) {
+      if (!columnNames.has(key)) error("INVALID_INPUT", `未知字段：${key}`);
+      if (value.kind === "bytes") {
+        const check = validateHexInput(value.hex);
+        if (!check.valid) error("INVALID_INPUT", check.message ?? "无效的十六进制输入");
+      }
+      if (value.kind === "number" && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.value.trim())) {
+        error("INVALID_INPUT", `数值字段 ${key} 的值无效`);
+      }
+    }
+  };
+  const validatePrimaryKey = (primaryKey: Record<string, CellValue>): void => {
+    if (pkColumns.length === 0) error("INVALID_INPUT", "该表没有主键，无法安全修改");
+    const submitted = Object.keys(primaryKey);
+    if (submitted.length !== pkColumns.length || pkColumns.some((column) => !(column in primaryKey))) {
+      error("INVALID_INPUT", "必须提供完整的主键列");
+    }
+    for (const column of pkColumns) {
+      const value = primaryKey[column];
+      if (!value || value.kind === "null") error("INVALID_INPUT", `主键列 ${column} 不能为 NULL`);
+    }
+    validateValues(primaryKey);
+  };
   for (const mutation of mutations) {
     if (mutation.kind === "insert") {
+      if (Object.keys(mutation.values).length === 0) error("INVALID_INPUT", "INSERT 值不能为空");
+      validateValues(mutation.values);
       const keys = Object.keys(mutation.values);
       const values = keys.map((key) => sqlLiteral(mutation.values[key] ?? nul));
       statements.push(`INSERT INTO ${qualified} (${keys.map(quoteIdent).join(", ")}) VALUES (${values.join(", ")});`);
     } else if (mutation.kind === "update") {
+      validatePrimaryKey(mutation.primaryKey);
+      validateValues(mutation.changes);
       const changes = Object.entries(mutation.changes);
-      const where = Object.entries(mutation.primaryKey)
-        .map(([key, value]) => `${quoteIdent(key)} = ${sqlLiteral(value)}`)
-        .join(" AND ");
       if (changes.length === 0) continue;
+      const where = Object.entries(mutation.primaryKey)
+        .map(([key, value]) => `${quoteIdent(key)} ${value.kind === "null" ? "IS NULL" : `= ${sqlLiteral(value)}`}`)
+        .join(" AND ");
       statements.push(
-        `UPDATE ${qualified} SET ${changes.map(([key, value]) => `${quoteIdent(key)} = ${sqlLiteral(value)}`).join(", ")} WHERE ${where} LIMIT 1;`,
+        `UPDATE ${qualified} SET ${changes.map(([key, value]) => `${quoteIdent(key)} = ${sqlLiteral(value)}`).join(", ")} WHERE ${where};`,
       );
     } else {
+      validatePrimaryKey(mutation.primaryKey);
       const where = Object.entries(mutation.primaryKey)
-        .map(([key, value]) => `${quoteIdent(key)} = ${sqlLiteral(value)}`)
+        .map(([key, value]) => `${quoteIdent(key)} ${value.kind === "null" ? "IS NULL" : `= ${sqlLiteral(value)}`}`)
         .join(" AND ");
       statements.push(`DELETE FROM ${qualified} WHERE ${where} LIMIT 1;`);
     }
@@ -873,6 +917,100 @@ function parseLimit(sql: string): number | undefined {
   return match[2] ? Number(match[2]) : Number(match[1]);
 }
 
+function findTopLevelKeyword(sql: string, keyword: string): number {
+  const target = keyword.toUpperCase();
+  let quote: "'" | '"' | "`" | null = null;
+  let depth = 0;
+  for (let index = 0; index < sql.length; index += 1) {
+    const char = sql[index];
+    if (quote) {
+      if (char === quote) {
+        if (sql[index + 1] === quote) index += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"' || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "(") depth += 1;
+    else if (char === ")") depth = Math.max(0, depth - 1);
+    if (depth !== 0) continue;
+    if (sql.slice(index, index + target.length).toUpperCase() !== target) continue;
+    const before = index === 0 ? " " : sql[index - 1] ?? " ";
+    const after = sql[index + target.length] ?? " ";
+    if (!/[A-Za-z0-9_$]/.test(before) && !/[A-Za-z0-9_$]/.test(after)) return index;
+  }
+  return -1;
+}
+
+function splitTopLevelList(input: string): string[] {
+  const parts: string[] = [];
+  let quote: "'" | '"' | "`" | null = null;
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < input.length; index += 1) {
+    const char = input[index];
+    if (quote) {
+      if (char === quote) {
+        if (input[index + 1] === quote) index += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (char === "'" || char === '"' || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "(") depth += 1;
+    else if (char === ")") depth = Math.max(0, depth - 1);
+    if (char === "," && depth === 0) {
+      parts.push(input.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function parseLiteralSelectItem(item: string): { name: string; columnType: string; dataType: string; value: CellValue } | null {
+  const trimmed = item.trim();
+  if (!trimmed) return null;
+  const asIndex = findTopLevelKeyword(trimmed, "as");
+  let expression = trimmed;
+  let alias: string | null = null;
+  if (asIndex >= 0) {
+    expression = trimmed.slice(0, asIndex).trim();
+    alias = trimmed.slice(asIndex + 2).trim().replace(/^`|`$/g, "");
+  }
+  const name = alias || expression;
+  if (/^null$/i.test(expression)) {
+    return { name, columnType: "varchar(255)", dataType: "varchar", value: nul };
+  }
+  if (/^(?:true|false)$/i.test(expression)) {
+    return { name, columnType: "tinyint(1)", dataType: "tinyint", value: bool(/^true$/i.test(expression)) };
+  }
+  const numeric = expression.match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/);
+  if (numeric?.[1]) {
+    const isDecimal = /[.eE]/.test(numeric[1]);
+    return {
+      name,
+      columnType: isDecimal ? "decimal(24,6)" : "bigint",
+      dataType: isDecimal ? "decimal" : "bigint",
+      value: num(numeric[1]),
+    };
+  }
+  const quoted = expression.match(/^'((?:''|[^'])*)'$/s) ?? expression.match(/^"((?:""|[^"])*)"$/s);
+  if (quoted) {
+    const quoteChar = expression[0];
+    const raw = quoted[1] ?? "";
+    const value = quoteChar === "'" ? raw.replace(/''/g, "'") : raw.replace(/""/g, '"');
+    return { name, columnType: "varchar(255)", dataType: "varchar", value: text(value) };
+  }
+  return null;
+}
+
 function executeSingleStatement(_connectionId: string, schema: string | null, statement: string): QueryResultSet {
   const trimmed = statement.trim().replace(/;\s*$/, "");
   const lower = trimmed.toLowerCase();
@@ -889,6 +1027,27 @@ function executeSingleStatement(_connectionId: string, schema: string | null, st
     error("QUERY_FAILED", "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version", { mysqlErrno: 1064, sqlState: "42000" });
   }
   if (lower.startsWith("select")) {
+    const fromIndex = findTopLevelKeyword(trimmed, "from");
+    if (fromIndex < 0) {
+      const selectList = trimmed.slice(/^select\s+/i.exec(trimmed)?.[0].length ?? 0).trim();
+      const parsedItems = splitTopLevelList(selectList).map(parseLiteralSelectItem);
+      if (parsedItems.length > 0 && parsedItems.every((item) => item !== null)) {
+        const items = parsedItems as Array<{ name: string; columnType: string; dataType: string; value: CellValue }>;
+        const columns: QueryColumn[] = items.map((item) => ({
+          name: item.name,
+          columnType: item.columnType,
+          dataType: item.dataType,
+          nullable: item.value.kind === "null",
+          isPrimaryKey: false,
+          isUnsigned: false,
+          isBinary: false,
+        }));
+        return buildResultSet(columns, [items.map((item) => item.value)], {
+          statement: trimmed,
+          executionTimeMs: Math.max(1, Math.round(performance.now() - started)),
+        });
+      }
+    }
     if (/select\s+version\s*\(/i.test(trimmed)) {
       return buildResultSet(
         [{ name: "VERSION()", columnType: "varchar(255)", dataType: "varchar", nullable: false, isPrimaryKey: false, isUnsigned: false, isBinary: false }],
@@ -1073,6 +1232,142 @@ function handleMultiQuery(request: MultiQueryRequest): MultiQueryResponse {
   return { queryId: request.queryId, results, totalExecutionTimeMs };
 }
 
+function connectionReadOnly(connectionId: string): boolean {
+  return state.configs.get(connectionId)?.readOnly ?? false;
+}
+
+function ensureWritable(connectionId: string, operation: string): void {
+  if (connectionReadOnly(connectionId)) {
+    error("READ_ONLY", `只读连接禁止执行${operation}`);
+  }
+}
+
+function csvCell(value: CellValue, nullAs: string): string {
+  if (value.kind === "null") return nullAs;
+  let textValue: string;
+  if (value.kind === "text") textValue = value.value;
+  else if (value.kind === "number") textValue = value.value;
+  else if (value.kind === "bool") textValue = value.value ? "1" : "0";
+  else if (value.kind === "json") textValue = value.value;
+  else textValue = `0x${value.hex.toUpperCase()}`;
+  const formulaDanger = (value.kind === "text" || value.kind === "json") && /^[=+\-@\t\r]/.test(textValue);
+  if (formulaDanger) textValue = `'${textValue}`;
+  return /[",\r\n]/.test(textValue) ? `"${textValue.replace(/"/g, '""')}"` : textValue;
+}
+
+function csvHeader(name: string): string {
+  const safe = /^[=+\-@\t\r]/.test(name) ? `'${name}` : name;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+function jsonRows(columns: string[], rows: CellValue[][]): unknown[] {
+  const keyCounts = new Map<string, number>();
+  const uniqueKeys = columns.map((name) => {
+    const count = (keyCounts.get(name) ?? 0) + 1;
+    keyCounts.set(name, count);
+    return count === 1 ? name : `${name}_${count}`;
+  });
+  return rows.map((row) => {
+    const record: Record<string, unknown> = {};
+    uniqueKeys.forEach((key, index) => {
+      const cell = row[index] ?? nul;
+      if (cell.kind === "null") record[key] = null;
+      else if (cell.kind === "text" || cell.kind === "number") record[key] = cell.value;
+      else if (cell.kind === "bool") record[key] = cell.value;
+      else if (cell.kind === "json") {
+        try { record[key] = JSON.parse(cell.value); } catch { record[key] = cell.value; }
+      } else record[key] = `0x${cell.hex.toUpperCase()}`;
+    });
+    return record;
+  });
+}
+
+function sqlInsertRows(tableName: string, columns: string[], rows: CellValue[][]): string {
+  if (rows.length === 0) return "";
+  const columnSql = columns.map(quoteIdent).join(", ");
+  return rows
+    .map((row) => `INSERT INTO ${quoteIdent(tableName)} (${columnSql}) VALUES (${row.map((cell) => sqlLiteral(cell ?? nul)).join(", ")});`)
+    .join("\n") + "\n";
+}
+
+function handleExport(request: ExportRequest): ExportResponse {
+  if (!request.source && !request.sql) error("INVALID_INPUT", "导出需要 resultSet 或 SQL 查询");
+  const nullAs = request.nullAs ?? "NULL";
+  if (nullAs.length > 64 || /[\x00-\x1f\x7f]/.test(nullAs) || /^[=+\-@\t\r]/.test(nullAs)) {
+    error("INVALID_INPUT", "nullAs 无效");
+  }
+  const destinationInput = request.destinationPath?.trim() ?? "";
+  if (destinationInput.includes("\0")) error("INVALID_INPUT", "目标路径包含无效字符");
+  const destinationPath = destinationInput || `~/Downloads/opencat-export-${Date.now()}.${request.format === "sqlInsert" ? "sql" : request.format}`;
+  if (mockFileSystem.has(destinationPath) && !request.overwrite) {
+    error("INVALID_INPUT", `目标文件已存在：${destinationPath}，请确认覆盖`);
+  }
+  if (destinationInput && /\/[^/]+\/[^/]+$/.test(destinationInput)) {
+    const parent = destinationInput.slice(0, destinationInput.lastIndexOf("/"));
+    if (!parent.endsWith("/Downloads") && !parent.endsWith("/tmp") && parent !== "." && parent !== "~" && parent !== "~/" && parent !== "") {
+      if (!mockFileSystem.has(`${parent}/.dir`)) error("INVALID_INPUT", `导出目录不存在：${parent}`);
+    }
+  }
+  const readOnly = connectionReadOnly(request.connectionId);
+  let columns: string[] = [];
+  let rows: CellValue[][] = [];
+  let truncated = false;
+  let sourceSql: string | null = null;
+  if (request.source?.kind === "resultSet") {
+    columns = request.source.columns;
+    rows = request.source.rows;
+    truncated = request.source.truncated;
+    sourceSql = request.source.statement ?? null;
+    if (columns.length === 0) error("INVALID_INPUT", "结果集导出至少需要一列");
+  } else {
+    const sql = request.source?.kind === "query" ? request.source.sql : request.sql ?? "";
+    if (!sql.trim()) error("INVALID_INPUT", "导出 SQL 不能为空");
+    const statements = splitSqlStatements(sql);
+    if (!isReadOnlySql(sql)) {
+      if (readOnly) error("READ_ONLY", "只读连接禁止执行写入型导出 SQL");
+      error("INVALID_INPUT", "导出 SQL 必须是只读查询");
+    }
+    if (statements.length !== 1) error("INVALID_INPUT", "导出 SQL 只能包含一条只读语句");
+    sourceSql = sql;
+    const schema = request.schema ?? state.configs.get(request.connectionId)?.database ?? "opencat_demo";
+    const first = statements[0]?.text ?? sql;
+    const result = executeSingleStatement(request.connectionId, schema, first);
+    columns = result.columns.map((column) => column.name);
+    rows = result.rows;
+    truncated = result.truncated;
+  }
+  if (request.maxRows !== null && request.maxRows !== undefined && rows.length > request.maxRows) {
+    rows = rows.slice(0, Math.max(0, request.maxRows));
+    truncated = true;
+  }
+  const tableName = request.tableName?.trim() || "exported_rows";
+  if (request.format === "sqlInsert" && !/^[A-Za-z_][A-Za-z0-9_$]*$/.test(tableName)) {
+    error("INVALID_INPUT", "表名无效");
+  }
+  let content: string;
+  if (request.format === "csv") {
+    const lines: string[] = [];
+    if (request.includeHeaders) lines.push(columns.map(csvHeader).join(","));
+    for (const row of rows) lines.push(row.map((cell) => csvCell(cell, nullAs)).join(","));
+    content = "\uFEFF" + lines.join("\r\n") + (lines.length > 0 ? "\r\n" : "");
+  } else if (request.format === "json") {
+    content = JSON.stringify(jsonRows(columns, rows), null, 2) + "\n";
+  } else {
+    content = sqlInsertRows(tableName, columns, rows);
+  }
+  mockFileSystem.set(destinationPath, content);
+  const encoded = new TextEncoder().encode(content);
+  void sourceSql;
+  return {
+    format: request.format,
+    destinationPath,
+    bytesWritten: encoded.length,
+    rowCount: rows.length,
+    truncated,
+    message: `已导出到 ${destinationPath}`,
+  };
+}
+
 function handleAlterTable(request: { connectionId: string; schema?: string | null; table: string; operations: AlterTableOp[] }): TableStructure {
   const schema = request.schema ?? "opencat_demo";
   const database = findBySchema(schema);
@@ -1178,33 +1473,12 @@ function createTableFromRequest(request: CreateTableRequest): TableStructure {
     })),
     engine: request.engine ?? "InnoDB",
     charset: request.charset ?? "utf8mb4",
-    collation: request.collation ?? "utf8mb4_0900_ai_ci",
+    collation: request.collation ?? defaultCollationForCharset(request.charset ?? "utf8mb4"),
     comment: request.comment ?? "",
   });
   database.tables.set(table.name, table);
   database.info.tableCount = database.tables.size;
   return buildStructure(table);
-}
-
-function handleExport(request: ExportRequest): ExportResponse {
-  let content = "";
-  if (request.format === "json") {
-    content = JSON.stringify([{ sql: request.sql, connectionId: request.connectionId, exportedAt: new Date().toISOString() }], null, 2);
-  } else if (request.format === "csv") {
-    content = "\uFEFF" + (request.includeHeaders ? "sql\n" : "") + JSON.stringify(request.sql) + "\n";
-  } else {
-    content = `-- OpenCat SQL export\n-- ${request.sql.replace(/\n/g, " ")}\n`;
-  }
-  const encoded = new TextEncoder().encode(content);
-  const destinationPath = request.destinationPath || `~/Downloads/opencat-export-${Date.now()}.${request.format === "sqlInsert" ? "sql" : request.format}`;
-  return {
-    format: request.format,
-    destinationPath,
-    bytesWritten: encoded.length,
-    rowCount: request.format === "json" ? 1 : 0,
-    truncated: false,
-    message: `已导出到 ${destinationPath}`,
-  };
 }
 
 export function createMockServer(): (command: string, request: unknown) => Promise<unknown> {
@@ -1245,6 +1519,10 @@ export function createMockServer(): (command: string, request: unknown) => Promi
         };
         state.connections.set(id, summary);
         state.configs.set(id, config);
+        if (existing) {
+          state.statuses.set(id, "disconnected");
+          state.cancelledQueries.clear();
+        }
         if (!state.statuses.has(id)) state.statuses.set(id, "disconnected");
         return cloneStateValue(summary);
       }
@@ -1302,12 +1580,13 @@ export function createMockServer(): (command: string, request: unknown) => Promi
       }
       case "create_database": {
         const req = request as CreateDatabaseRequest;
+        ensureWritable(req.connectionId, "创建数据库");
         if (!req.name.trim()) error("INVALID_INPUT", "数据库名不能为空");
         if (state.databases.has(req.name)) error("QUERY_FAILED", `Can't create database '${req.name}'; database exists`, { mysqlErrno: 1007, sqlState: "HY000" });
         const info: DatabaseInfo = {
           name: req.name,
           charset: req.charset ?? "utf8mb4",
-          collation: req.collation ?? "utf8mb4_0900_ai_ci",
+          collation: req.collation ?? defaultCollationForCharset(req.charset ?? "utf8mb4"),
           sizeBytes: 0,
           tableCount: 0,
         };
@@ -1316,6 +1595,7 @@ export function createMockServer(): (command: string, request: unknown) => Promi
       }
       case "drop_database": {
         const req = request as { connectionId: string; database: string };
+        ensureWritable(req.connectionId, "删除数据库");
         if (!state.databases.has(req.database)) error("NOT_FOUND", `Unknown database '${req.database}'`);
         state.databases.delete(req.database);
         return null;
@@ -1356,13 +1636,18 @@ export function createMockServer(): (command: string, request: unknown) => Promi
         return cloneStateValue(buildStructure(table));
       }
       case "create_table": {
-        return cloneStateValue(createTableFromRequest(request as CreateTableRequest));
+        const req = request as CreateTableRequest;
+        ensureWritable(req.connectionId, "创建表");
+        return cloneStateValue(createTableFromRequest(req));
       }
       case "alter_table": {
-        return cloneStateValue(handleAlterTable(request as { connectionId: string; schema?: string | null; table: string; operations: AlterTableOp[] }));
+        const req = request as { connectionId: string; schema?: string | null; table: string; operations: AlterTableOp[] };
+        ensureWritable(req.connectionId, "修改表结构");
+        return cloneStateValue(handleAlterTable(req));
       }
       case "drop_table": {
         const req = request as { connectionId: string; schema: string; table: string };
+        ensureWritable(req.connectionId, "删除表");
         const database = findBySchema(req.schema);
         if (database.tables.has(req.table)) database.tables.delete(req.table);
         else if (database.views.has(req.table)) database.views.delete(req.table);
@@ -1372,6 +1657,9 @@ export function createMockServer(): (command: string, request: unknown) => Promi
       }
       case "execute_multi_query": {
         const req = request as MultiQueryRequest;
+        if (connectionReadOnly(req.connectionId) && !isReadOnlySql(req.sql)) {
+          error("READ_ONLY", "只读连接禁止执行写操作");
+        }
         if (state.cancelledQueries.has(req.queryId)) {
           state.cancelledQueries.delete(req.queryId);
           error("QUERY_CANCELLED", "Query was cancelled by user");
@@ -1380,7 +1668,12 @@ export function createMockServer(): (command: string, request: unknown) => Promi
         if (sleepMatch?.[1]) {
           const durationMs = Math.min(15000, Number.parseFloat(sleepMatch[1]) * 1000);
           const startedWait = performance.now();
+          const timeoutMs = req.timeoutMs && req.timeoutMs > 0 ? req.timeoutMs : 30000;
           while (performance.now() - startedWait < durationMs) {
+            if (performance.now() - startedWait >= timeoutMs) {
+              state.cancelledQueries.delete(req.queryId);
+              error("QUERY_CANCELLED", "查询超时");
+            }
             if (state.cancelledQueries.has(req.queryId)) {
               state.cancelledQueries.delete(req.queryId);
               const elapsed = Math.round(performance.now() - startedWait);
@@ -1432,6 +1725,7 @@ export function createMockServer(): (command: string, request: unknown) => Promi
       }
       case "apply_table_changes": {
         const req = request as ApplyChangesRequest;
+        ensureWritable(req.connectionId, "修改表数据");
         const table = findTable(req.schema ?? "opencat_demo", req.table);
         const statements = mutationStatements(table, req.mutations);
         if (req.previewOnly) {

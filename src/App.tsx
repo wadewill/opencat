@@ -60,6 +60,19 @@ export function App() {
   const [createTableTarget, setCreateTableTarget] = useState<{ connectionId: string; database: string } | null>(null);
   const resizingSidebar = useRef(false);
   const resizingLog = useRef(false);
+  const refreshAllSerial = useRef(0);
+  const [mountedTabIds, setMountedTabIds] = useState<Set<string>>(() => new Set(activeTabId ? [activeTabId] : []));
+
+  useEffect(() => {
+    setMountedTabIds((previous) => {
+      const next = new Set<string>();
+      for (const tab of tabs) {
+        if (previous.has(tab.id) || tab.id === activeTabId) next.add(tab.id);
+      }
+      if (next.size === previous.size && Array.from(next).every((id) => previous.has(id))) return previous;
+      return next;
+    });
+  }, [activeTabId, tabs]);
 
   useEffect(() => {
     syncInitialTheme();
@@ -185,23 +198,37 @@ export function App() {
   }, [handleNewQuery, requestCloseTab, toggleLogDrawer]);
 
   const handleRefreshAll = useCallback(async (): Promise<void> => {
+    const serial = ++refreshAllSerial.current;
     setRefreshing(true);
     try {
       const list = await ipc.listConnections();
+      if (serial !== refreshAllSerial.current) return;
       setConnections(list);
-      for (const connection of list) {
-        if ((statuses[connection.id] ?? "disconnected") === "connected") {
-          const databases = await ipc.listDatabases({ connectionId: connection.id });
-          useConnectionStore.getState().setDatabases(connection.id, databases);
-        }
-      }
+      const snapshot = list.map((connection) => ({
+        id: connection.id,
+        connected: (useConnectionStore.getState().statuses[connection.id] ?? "disconnected") === "connected",
+      }));
+      await Promise.all(
+        snapshot.map(async (connection) => {
+          if (!connection.connected) return;
+          try {
+            const databases = await ipc.listDatabases({ connectionId: connection.id });
+            if (serial !== refreshAllSerial.current) return;
+            if ((useConnectionStore.getState().statuses[connection.id] ?? "disconnected") === "connected") {
+              useConnectionStore.getState().setDatabases(connection.id, databases);
+            }
+          } catch (error: unknown) {
+            if (serial === refreshAllSerial.current) reportIpcError(error, "刷新连接失败");
+          }
+        }),
+      );
       useAppStore.getState().pushToast({ kind: "success", title: "已刷新连接与数据库列表" });
     } catch (error: unknown) {
-      reportIpcError(error, "刷新失败");
+      if (serial === refreshAllSerial.current) reportIpcError(error, "刷新失败");
     } finally {
-      setRefreshing(false);
+      if (serial === refreshAllSerial.current) setRefreshing(false);
     }
-  }, [setConnections, statuses]);
+  }, [setConnections]);
 
   return (
     <div className="flex h-screen min-h-0 w-screen min-w-0 flex-col overflow-hidden bg-app text-ink" data-testid="app-shell">
@@ -255,19 +282,25 @@ export function App() {
                 onNewQuery={handleNewQuery}
               />
             ) : (
-              tabs.map((tab) => (
-                <div
-                  key={tab.id}
-                  className={tab.id === activeTabId ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "hidden"}
-                  data-testid={`workspace-tab-${tab.id}`}
-                >
-                  <ErrorBoundary fallback={() => <PaneError label={tab.title} />}>
-                    {tab.type === "table-data" ? <MemoTableDataView tab={tab} /> : null}
-                    {tab.type === "table-structure" ? <MemoTableStructureView tab={tab} /> : null}
-                    {tab.type === "query" ? <QueryView tab={tab as QueryTab} active={tab.id === activeTabId} /> : null}
-                  </ErrorBoundary>
-                </div>
-              ))
+              tabs.map((tab) => {
+                const isActive = tab.id === activeTabId;
+                const hasMounted = isActive || mountedTabIds.has(tab.id);
+                return (
+                  <div
+                    key={tab.id}
+                    className={isActive ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "hidden"}
+                    data-testid={`workspace-tab-${tab.id}`}
+                  >
+                    {hasMounted ? (
+                      <ErrorBoundary fallback={() => <PaneError label={tab.title} />}>
+                        {tab.type === "table-data" ? <MemoTableDataView tab={tab} /> : null}
+                        {tab.type === "table-structure" ? <MemoTableStructureView tab={tab} /> : null}
+                        {tab.type === "query" ? <QueryView tab={tab as QueryTab} active={isActive} /> : null}
+                      </ErrorBoundary>
+                    ) : null}
+                  </div>
+                );
+              })
             )}
           </div>
 

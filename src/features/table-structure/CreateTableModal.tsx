@@ -8,7 +8,7 @@ import { reportIpcError, useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useTabStore } from "../../stores/useTabStore";
 import type { ColumnDefinition, CreateTableRequest, IndexSchema } from "../../types/ipc";
-import { cn } from "../../lib/utils";
+import { CHARSET_COLLATIONS, cn, defaultCollationForCharset, validateMysqlColumnType } from "../../lib/utils";
 
 interface CreateTableModalProps {
   open: boolean;
@@ -39,9 +39,11 @@ function emptyColumn(index: number): ColumnDraft {
 const inputClass = "h-8 w-full rounded-md border border-line bg-app px-2 text-xs text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent/15";
 
 export function CreateTableModal({ open, connectionId, database, onClose, onCreated }: CreateTableModalProps) {
+  const readOnly = useConnectionStore((state) => (state.connections.find((item) => item.id === connectionId)?.readOnly ?? false));
   const [tableName, setTableName] = useState("");
   const [engine, setEngine] = useState("InnoDB");
   const [charset, setCharset] = useState("utf8mb4");
+  const [collation, setCollation] = useState("utf8mb4_0900_ai_ci");
   const [comment, setComment] = useState("");
   const [columns, setColumns] = useState<ColumnDraft[]>([{ ...emptyColumn(0), name: "id", columnType: "bigint unsigned", nullable: false, autoIncrement: true, primaryKey: true }]);
   const [defaultValueDrafts, setDefaultValueDrafts] = useState<Record<string, string>>({});
@@ -53,6 +55,7 @@ export function CreateTableModal({ open, connectionId, database, onClose, onCrea
     setTableName("");
     setEngine("InnoDB");
     setCharset("utf8mb4");
+    setCollation("utf8mb4_0900_ai_ci");
     setComment("");
     setDefaultValueDrafts({});
     setError("");
@@ -72,6 +75,10 @@ export function CreateTableModal({ open, connectionId, database, onClose, onCrea
   };
 
   const handleCreate = async (): Promise<void> => {
+    if (readOnly) {
+      setError("只读连接不允许创建表");
+      return;
+    }
     if (!tableName.trim()) {
       setError("请输入表名");
       return;
@@ -82,7 +89,7 @@ export function CreateTableModal({ open, connectionId, database, onClose, onCrea
         ...item,
         name: item.name.trim(),
         columnType: item.columnType.trim() || "varchar(255)",
-        defaultValue: defaultValueDrafts[item.key] ? defaultValueDrafts[item.key] : null,
+        defaultValue: defaultValueDrafts[item.key]?.trim() ? defaultValueDrafts[item.key]!.trim() : null,
       }));
     if (cleaned.length === 0) {
       setError("至少需要定义一个字段");
@@ -95,6 +102,38 @@ export function CreateTableModal({ open, connectionId, database, onClose, onCrea
         return;
       }
       duplicate.add(column.name);
+      if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(column.name)) {
+        setError(`字段名包含非法字符：${column.name}`);
+        return;
+      }
+      const typeCheck = validateMysqlColumnType(column.columnType);
+      if (!typeCheck.valid) {
+        setError(`字段类型无效：${column.columnType}（${typeCheck.message ?? "不支持的语法"}）`);
+        return;
+      }
+      if (column.autoIncrement && !/^(?:tinyint|smallint|mediumint|int|integer|bigint)\b/i.test(column.columnType)) {
+        setError(`自动递增仅支持整数类型：${column.name}`);
+        return;
+      }
+      if (column.autoIncrement && !column.primaryKey && !column.unique) {
+        setError(`自增字段必须为主键或唯一索引：${column.name}`);
+        return;
+      }
+      if (column.primaryKey && column.nullable) {
+        setError(`主键字段不能为 NULL：${column.name}`);
+        return;
+      }
+      if (column.primaryKey) {
+        const type = column.columnType.toLowerCase();
+        if (/(?:text|blob|json|geometry)/.test(type)) {
+          setError(`该类型不能作为主键：${column.name}`);
+          return;
+        }
+      }
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_$]*$/.test(tableName.trim())) {
+      setError("表名只能包含字母、数字、下划线和 $，且不能以数字开头");
+      return;
     }
     setSaving(true);
     setError("");
@@ -116,7 +155,7 @@ export function CreateTableModal({ open, connectionId, database, onClose, onCrea
         foreignKeys: [],
         engine,
         charset,
-        collation: `${charset}_0900_ai_ci`,
+        collation,
         comment: comment.trim() || null,
       };
       await ipc.createTable(request);
@@ -147,13 +186,16 @@ export function CreateTableModal({ open, connectionId, database, onClose, onCrea
         <>
           {error ? <span className="mr-auto text-xs text-danger">{error}</span> : null}
           <Button variant="ghost" onClick={onClose} disabled={saving}>取消</Button>
-          <Button variant="primary" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} onClick={() => void handleCreate()} disabled={saving}>
+          <Button variant="primary" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} onClick={() => void handleCreate()} disabled={saving || readOnly} title={readOnly ? "只读连接不允许创建表" : undefined}>
             {saving ? "创建中…" : "创建表"}
           </Button>
         </>
       }
     >
       <div className="space-y-4">
+        {readOnly ? (
+          <div className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">只读连接不允许创建表，请切换到可写连接后重试。</div>
+        ) : null}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="space-y-1">
             <span className="text-[11px] text-muted">表名</span>
@@ -169,10 +211,23 @@ export function CreateTableModal({ open, connectionId, database, onClose, onCrea
           </label>
           <label className="space-y-1">
             <span className="text-[11px] text-muted">字符集</span>
-            <select aria-label="表字符集" value={charset} onChange={(event) => setCharset(event.target.value)} className={inputClass}>
-              <option value="utf8mb4">utf8mb4</option>
-              <option value="utf8mb3">utf8mb3</option>
-              <option value="latin1">latin1</option>
+            <select
+              aria-label="表字符集"
+              value={charset}
+              onChange={(event) => {
+                const next = event.target.value;
+                setCharset(next);
+                setCollation(defaultCollationForCharset(next));
+              }}
+              className={inputClass}
+            >
+              {Object.keys(CHARSET_COLLATIONS).map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-muted">排序规则</span>
+            <select aria-label="表排序规则" value={collation} onChange={(event) => setCollation(event.target.value)} className={inputClass}>
+              {(CHARSET_COLLATIONS[charset] ?? []).map((item) => <option key={item} value={item}>{item}</option>)}
             </select>
           </label>
           <label className="space-y-1">

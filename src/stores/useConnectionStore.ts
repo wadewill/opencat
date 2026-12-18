@@ -131,12 +131,31 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       delete caches[connectionId];
       const statuses = { ...state.statuses };
       delete statuses[connectionId];
+      const selectedDatabase = { ...state.selectedDatabase };
+      delete selectedDatabase[connectionId];
+      const expandedNodes = { ...state.expandedNodes };
+      for (const key of Object.keys(expandedNodes)) {
+        if (
+          key === `conn:${connectionId}` ||
+          key === `db:${connectionId}` ||
+          key.startsWith(`db:${connectionId}:`) ||
+          key.startsWith(`schema:${connectionId}:`)
+        ) {
+          delete expandedNodes[key];
+        }
+      }
+      const connections = state.connections.filter((item) => item.id !== connectionId);
+      const selectedConnectionId =
+        state.selectedConnectionId === connectionId
+          ? connections[0]?.id ?? null
+          : state.selectedConnectionId;
       return {
-        connections: state.connections.filter((item) => item.id !== connectionId),
+        connections,
         caches,
         statuses,
-        selectedConnectionId:
-          state.selectedConnectionId === connectionId ? null : state.selectedConnectionId,
+        expandedNodes,
+        selectedDatabase,
+        selectedConnectionId,
       };
     }),
 }));
