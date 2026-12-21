@@ -1,4 +1,3 @@
-import { format } from "sql-formatter";
 import {
   AlignLeft,
   Bookmark,
@@ -41,9 +40,11 @@ interface QueryViewProps {
 function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   const updateTab = useTabStore((state) => state.updateTab);
   const nextQueryId = useTabStore((state) => state.nextQueryId);
-  const caches = useConnectionStore((state) => state.caches);
+  // Narrow selectors: subscribing to the whole `caches` map re-rendered every
+  // open query tab whenever any connection's schema cache changed.
+  const databases = useConnectionStore((state) => state.caches[tab.connectionId]?.databases);
   const connection = useConnectionStore((state) => state.connections.find((item) => item.id === tab.connectionId));
-  const databases = caches[tab.connectionId]?.databases ?? [];
+  const databaseList = useMemo(() => databases ?? [], [databases]);
 
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [resultPage, setResultPage] = useState(0);
@@ -66,6 +67,8 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   const executionSerialRef = useRef(0);
   const runningRef = useRef(tab.running);
   runningRef.current = tab.running;
+  const sqlTextRef = useRef(tab.sqlText);
+  sqlTextRef.current = tab.sqlText;
 
   useEffect(() => {
     return () => {
@@ -135,7 +138,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
         return;
       }
       const editorValue = editorRef.current?.getValue();
-      const sql = overrideSql ?? (editorValue !== undefined && editorValue.length > 0 ? editorValue : tab.sqlText);
+      const sql = overrideSql ?? (editorValue !== undefined && editorValue.length > 0 ? editorValue : sqlTextRef.current);
       if (!sql.trim()) {
         useAppStore.getState().pushToast({ kind: "info", title: "请输入要执行的 SQL" });
         return;
@@ -233,7 +236,9 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
         }
       }
     },
-    [connection?.readOnly, historyOpen, loadDrawers, nextQueryId, tab.connectionId, tab.database, tab.id, tab.sqlText, updateTab],
+    // `tab.sqlText` is read through a ref: depending on it directly rebuilt
+    // `execute` (and the CodeMirror keymap closures) on every keystroke.
+    [connection?.readOnly, historyOpen, loadDrawers, nextQueryId, tab.connectionId, tab.database, tab.id, updateTab],
   );
 
   const handleRunSelection = useCallback(
@@ -258,10 +263,14 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
     }
   };
 
-  const handleFormat = (): void => {
-    if (!tab.sqlText.trim()) return;
+  const handleFormat = async (): Promise<void> => {
+    const currentSql = sqlTextRef.current;
+    if (!currentSql.trim()) return;
     try {
-      const formatted = format(tab.sqlText, { language: "mysql", tabWidth: 2, keywordCase: "upper" });
+      // Loaded on demand: the formatter is ~100 KB of the bundle and is only
+      // needed when the user actually asks to format.
+      const { format } = await import("sql-formatter");
+      const formatted = format(currentSql, { language: "mysql", tabWidth: 2, keywordCase: "upper" });
       updateTab<QueryTab>(tab.id, { sqlText: formatted, dirty: true });
     } catch (error: unknown) {
       useAppStore.getState().pushToast({ kind: "warning", title: "SQL 格式化失败", message: error instanceof Error ? error.message : "无法解析 SQL" });
@@ -276,7 +285,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
         id: tab.savedId,
         name: saveName.trim(),
         description: saveDescription.trim() || null,
-        sql: tab.sqlText,
+        sql: sqlTextRef.current,
         connectionId: tab.connectionId,
         schema: tab.database,
         tags: saveTags.split(",").map((tag) => tag.trim()).filter(Boolean),
@@ -366,7 +375,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
     return activeResult.rows.slice(start, start + resultPageSize);
   }, [activeResult, safeResultPage]);
   const exportResult = exportIndex !== null ? tab.results[exportIndex] ?? null : activeResult ?? null;
-  const exportSql = exportResult?.statement ?? tab.messageSummary?.sql ?? tab.sqlText;
+  const exportSql = exportResult?.statement ?? tab.messageSummary?.sql ?? sqlTextRef.current;
   const canExport = Boolean(exportResult && exportResult.columns.length > 0);
 
   const selectDatabase = (database: string): void => {
@@ -386,7 +395,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
               className="h-7 appearance-none rounded-md border border-line bg-app pl-6 pr-6 font-mono text-[11px] text-ink outline-none focus:border-accent"
             >
               <option value="">(无默认数据库)</option>
-              {databases.map((database) => (
+              {databaseList.map((database) => (
                 <option key={database.name} value={database.name}>{database.name}</option>
               ))}
             </select>
@@ -402,7 +411,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
             停止查询
           </Button>
           <div className="mx-1 h-4 w-px bg-line" />
-          <Button size="xs" variant="ghost" icon={<AlignLeft size={12} />} onClick={handleFormat}>
+          <Button size="xs" variant="ghost" icon={<AlignLeft size={12} />} onClick={() => void handleFormat()}>
             格式化 SQL
           </Button>
           <Button size="xs" variant="ghost" icon={<Save size={12} />} onClick={() => setSaveOpen(true)}>

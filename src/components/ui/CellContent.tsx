@@ -4,6 +4,20 @@ import { memo } from "react";
 import { binaryTypeLabel, cellText, cn, parseJsonCell } from "../../lib/utils";
 import type { CellValue } from "../../types/ipc";
 
+/**
+ * Long values are truncated before being used as a `title`. A multi-megabyte
+ * TEXT cell used to put its entire payload into a DOM attribute on every
+ * rendered cell, which inflated the DOM and made hover tooltips unusable.
+ */
+const TITLE_PREVIEW_LIMIT = 512;
+
+function titleFor(value: string): string | undefined {
+  if (!value) return undefined;
+  return value.length > TITLE_PREVIEW_LIMIT
+    ? `${value.slice(0, TITLE_PREVIEW_LIMIT)}…`
+    : value;
+}
+
 interface CellContentProps {
   value: CellValue;
   compact?: boolean;
@@ -28,13 +42,13 @@ function CellContentComponent({ value, compact = false, columnType, isBinary }: 
         );
       }
       return (
-        <span className="block truncate text-ink" title={compact ? undefined : value.value}>
+        <span className="block truncate text-ink" title={compact ? undefined : titleFor(value.value)}>
           {value.value}
         </span>
       );
     case "number":
       return (
-        <span className="block w-full truncate text-right font-mono tabular-nums text-ink" title={value.value}>
+        <span className="block w-full truncate text-right font-mono tabular-nums text-ink" title={titleFor(value.value)}>
           {value.value}
         </span>
       );
@@ -55,7 +69,7 @@ function CellContentComponent({ value, compact = false, columnType, isBinary }: 
       const parsed = parseJsonCell(value.value);
       const preview = parsed.compact;
       return (
-        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={value.value}>
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={titleFor(value.value)}>
           <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-accent/10 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase text-accent">
             <Braces size={9} />
             JSON
@@ -69,7 +83,7 @@ function CellContentComponent({ value, compact = false, columnType, isBinary }: 
         const label = binaryTypeLabel(columnType, isBinary);
         const isFallback = !isBinary && !/blob|binary|bit|geometry/i.test(columnType ?? "");
         return (
-          <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={value.hex}>
+          <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={titleFor(value.hex)}>
             <span className="inline-flex shrink-0 items-center rounded bg-warning/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-warning">
               {label} ({value.byteLen} B)
             </span>

@@ -6,10 +6,11 @@
 //! with restrictive permissions. All writes use a same-directory temporary
 //! file followed by an atomic rename.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -23,8 +24,8 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::types::{
-    ConnectionConfig, ConnectionSummary, QueryHistoryItem, QueryHistoryRequest,
-    SaveConnectionRequest, SaveQueryRequest, SavedQueryItem,
+    ConnectionConfig, ConnectionSummary, QueryHistoryItem, SaveConnectionRequest, SaveQueryRequest,
+    SavedQueryItem,
 };
 
 const KEY_FILE: &str = ".opencat.key";
@@ -133,6 +134,9 @@ impl StoredConnection {
 struct StorageData {
     connections: Vec<StoredConnection>,
     history: Vec<QueryHistoryItem>,
+    /// Encrypted mirror of `history` so appending one entry never re-encrypts
+    /// the whole (up to 500 entry) history file.
+    stored_history: Vec<StoredHistoryItem>,
     saved_queries: Vec<SavedQueryItem>,
     loaded_connections: bool,
     loaded_history: bool,
@@ -143,6 +147,13 @@ struct StorageData {
 pub struct StorageService {
     dir: PathBuf,
     inner: Arc<Mutex<StorageData>>,
+    /// Encryption key material is immutable once published, so it is read from
+    /// disk exactly once instead of on every seal/open call.
+    key: Arc<StdMutex<Option<[u8; 32]>>>,
+    /// Decrypted connection profiles. Reading a profile used to hit the storage
+    /// mutex, re-read the key file and run AES-GCM on every `get_conn`; the
+    /// cache is invalidated whenever a profile is written or deleted.
+    config_cache: Arc<StdMutex<HashMap<String, ConnectionConfig>>>,
 }
 
 impl StorageService {
@@ -163,6 +174,8 @@ impl StorageService {
         Ok(Self {
             dir,
             inner: Arc::new(Mutex::new(StorageData::default())),
+            key: Arc::new(StdMutex::new(None)),
+            config_cache: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -181,8 +194,21 @@ impl StorageService {
             let history: Vec<StoredHistoryItem> =
                 read_json_or_default(&self.dir.join(HISTORY_FILE))?;
             data.history = history
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|item| item.decrypt(self))
+                .collect::<AppResult<Vec<_>>>()?;
+            // Legacy plaintext entries are re-sealed once at load time so the
+            // incremental append path never writes plaintext back to disk.
+            data.stored_history = history
+                .into_iter()
+                .map(|item| {
+                    if item.sql_ciphertext.is_some() {
+                        Ok(item)
+                    } else {
+                        StoredHistoryItem::from_item(self, item.item)
+                    }
+                })
                 .collect::<AppResult<Vec<_>>>()?;
             data.loaded_history = true;
         }
@@ -237,6 +263,8 @@ impl StorageService {
             .find(|item| item.id == id)
             .map(StoredConnection::summary)
             .ok_or_else(|| AppError::internal("Saved connection disappeared from storage"))?;
+        drop(data);
+        self.invalidate_config_cache(&id);
         Ok(summary)
     }
 
@@ -250,7 +278,34 @@ impl StorageService {
             .collect())
     }
 
+    fn cached_config(&self, id: &str) -> Option<ConnectionConfig> {
+        self.config_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    fn cache_config(&self, config: ConnectionConfig) {
+        self.config_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(config.id.clone(), config);
+    }
+
+    fn invalidate_config_cache(&self, id: &str) {
+        self.config_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+    }
+
     pub async fn get_connection(&self, id: &str) -> AppResult<ConnectionConfig> {
+        // Hot path: `get_conn` resolves the profile before every query, so a
+        // cached copy avoids a storage-mutex round trip plus AES decryption.
+        if let Some(config) = self.cached_config(id) {
+            return Ok(config);
+        }
         let mut data = self.inner.lock().await;
         self.ensure_loaded(&mut data).await?;
         let stored = data
@@ -259,8 +314,9 @@ impl StorageService {
             .find(|item| item.id == id)
             .cloned()
             .ok_or_else(|| AppError::not_found(format!("Connection '{id}' was not found")))?;
+        drop(data);
         let password = self.decrypt_password(&stored.password_ciphertext)?;
-        Ok(ConnectionConfig {
+        let config = ConnectionConfig {
             id: stored.id,
             name: stored.name,
             host: stored.host,
@@ -272,7 +328,9 @@ impl StorageService {
             connect_timeout_secs: stored.connect_timeout_secs,
             read_only: stored.read_only,
             color: stored.color,
-        })
+        };
+        self.cache_config(config.clone());
+        Ok(config)
     }
 
     pub async fn delete_connection(&self, id: &str) -> AppResult<()> {
@@ -285,13 +343,20 @@ impl StorageService {
                 "Connection '{id}' was not found"
             )));
         }
-        self.write_json_locked(&data.connections, CONNECTIONS_FILE)
+        let result = self.write_json_locked(&data.connections, CONNECTIONS_FILE);
+        drop(data);
+        self.invalidate_config_cache(id);
+        result
     }
 
     pub async fn record_history(&self, mut item: QueryHistoryItem) -> AppResult<()> {
         if item.id.trim().is_empty() {
             item.id = Uuid::new_v4().to_string();
         }
+        // Serialize (and re-encrypt) the file on the blocking pool: this used to
+        // run on the async runtime while holding the storage mutex, adding a
+        // full rewrite + fsync to the tail of every query execution.
+        let stored = StoredHistoryItem::from_item(self, item.clone())?;
         let mut data = self.inner.lock().await;
         self.ensure_loaded(&mut data).await?;
         data.history.push(item);
@@ -299,11 +364,16 @@ impl StorageService {
             let excess = data.history.len() - MAX_HISTORY_ENTRIES;
             data.history.drain(0..excess);
         }
-        let mut stored = Vec::with_capacity(data.history.len());
-        for item in &data.history {
-            stored.push(StoredHistoryItem::from_item(self, item.clone())?);
+        // Only the newly appended entry needs encryption; the rest is already
+        // ciphertext in `stored_history` and is reused verbatim.
+        data.stored_history.push(stored);
+        if data.stored_history.len() > MAX_HISTORY_ENTRIES {
+            let excess = data.stored_history.len() - MAX_HISTORY_ENTRIES;
+            data.stored_history.drain(0..excess);
         }
-        self.write_json_locked(&stored, HISTORY_FILE)
+        let payload = data.stored_history.clone();
+        drop(data);
+        self.write_json_off_thread(payload, HISTORY_FILE).await
     }
 
     pub async fn list_query_history(
@@ -332,10 +402,15 @@ impl StorageService {
         self.ensure_loaded(&mut data).await?;
         if let Some(id) = connection_id.filter(|value| !value.trim().is_empty()) {
             data.history.retain(|item| item.connection_id != id);
+            data.stored_history
+                .retain(|item| item.item.connection_id != id);
         } else {
             data.history.clear();
+            data.stored_history.clear();
         }
-        self.write_json_locked(&Vec::<StoredHistoryItem>::new(), HISTORY_FILE)
+        let payload = data.stored_history.clone();
+        drop(data);
+        self.write_json_off_thread(payload, HISTORY_FILE).await
     }
 
     pub async fn save_query(&self, request: SaveQueryRequest) -> AppResult<SavedQueryItem> {
@@ -421,10 +496,30 @@ impl StorageService {
     }
 
     fn write_json_locked<T: Serialize>(&self, value: &T, file_name: &str) -> AppResult<()> {
-        let serialized = serde_json::to_vec_pretty(value).map_err(|error| {
+        let serialized = serde_json::to_vec(value).map_err(|error| {
             AppError::storage_failed(format!("Failed to serialize {file_name}: {error}"))
         })?;
         atomic_write(&self.dir.join(file_name), &serialized)
+    }
+
+    /// Serializes and atomically writes a file on the blocking pool so fsync
+    /// never stalls the async runtime (and therefore the UI command loop).
+    async fn write_json_off_thread<T: Serialize + Send + 'static>(
+        &self,
+        value: T,
+        file_name: &'static str,
+    ) -> AppResult<()> {
+        let path = self.dir.join(file_name);
+        tokio::task::spawn_blocking(move || {
+            let serialized = serde_json::to_vec(&value).map_err(|error| {
+                AppError::storage_failed(format!("Failed to serialize {file_name}: {error}"))
+            })?;
+            atomic_write(&path, &serialized)
+        })
+        .await
+        .map_err(|error| {
+            AppError::storage_failed(format!("Failed to persist {file_name}: {error}"))
+        })?
     }
 
     fn load_existing_key(&self, key_path: &Path) -> AppResult<Option<[u8; 32]>> {
@@ -446,6 +541,32 @@ impl StorageService {
     }
 
     fn load_or_create_key(&self) -> AppResult<[u8; 32]> {
+        if let Some(key) = *self
+            .key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Ok(key);
+        }
+        let key = self.load_or_create_key_uncached()?;
+        *self
+            .key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(key);
+        Ok(key)
+    }
+
+    /// Drops the cached key so the next operation re-reads it from disk. Used by
+    /// tests that rewrite or invalidate the key file behind the service.
+    #[cfg(test)]
+    fn invalidate_key_cache(&self) {
+        *self
+            .key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn load_or_create_key_uncached(&self) -> AppResult<[u8; 32]> {
         let key_path = self.dir.join(KEY_FILE);
         if let Some(key) = self.load_existing_key(&key_path)? {
             return Ok(key);
@@ -781,33 +902,6 @@ fn restrict_dir_permissions(path: &Path) -> AppResult<()> {
 #[cfg(not(unix))]
 fn restrict_dir_permissions(_path: &Path) -> AppResult<()> {
     Ok(())
-}
-
-pub async fn list_query_history(request: QueryHistoryRequest) -> AppResult<Vec<QueryHistoryItem>> {
-    let service = StorageService::new()?;
-    service
-        .list_query_history(request.connection_id.as_deref(), request.limit)
-        .await
-}
-
-pub async fn clear_query_history(connection_id: Option<String>) -> AppResult<()> {
-    let service = StorageService::new()?;
-    service.clear_query_history(connection_id.as_deref()).await
-}
-
-pub async fn save_query(request: SaveQueryRequest) -> AppResult<SavedQueryItem> {
-    let service = StorageService::new()?;
-    service.save_query(request).await
-}
-
-pub async fn list_saved_queries() -> AppResult<Vec<SavedQueryItem>> {
-    let service = StorageService::new()?;
-    service.list_saved_queries().await
-}
-
-pub async fn delete_saved_query(id: String) -> AppResult<()> {
-    let service = StorageService::new()?;
-    service.delete_saved_query(&id).await
 }
 
 #[cfg(test)]
@@ -1223,6 +1317,7 @@ mod tests {
         let _ = service.encrypt_secret("seed").expect("publish valid key");
         let key_path = dir.join(".opencat.key");
         fs::write(&key_path, b"short").expect("write invalid key");
+        service.invalidate_key_cache();
         let bad = service
             .encrypt_secret("again")
             .expect_err("invalid key length must be rejected");

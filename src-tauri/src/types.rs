@@ -460,6 +460,9 @@ pub struct TableDataResponse {
     pub rows: Vec<Vec<CellValue>>,
     pub primary_key_columns: Vec<String>,
     pub total_rows: Option<u64>,
+    /// `false` when `total_rows` comes from `INFORMATION_SCHEMA.TABLE_ROWS`
+    /// (an optimizer estimate) rather than an exact `COUNT(*)`.
+    pub total_rows_exact: bool,
     pub page: u32,
     pub page_size: u32,
     pub execution_time_ms: u64,

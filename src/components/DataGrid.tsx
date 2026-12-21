@@ -111,15 +111,30 @@ function parseInputToCell(column: QueryColumn, raw: string): CellValue {
   return { kind: "text", value: raw };
 }
 
+const WIDTH_SAMPLE_LIMIT = 120;
+
+/**
+ * Samples up to `WIDTH_SAMPLE_LIMIT` rows spread across the whole result set.
+ * Sampling only the first 60 rows meant a wide value further down the page
+ * produced a column that was too narrow and then jumped on the next page.
+ */
+function sampleRowIndexes(rowCount: number): number[] {
+  if (rowCount <= WIDTH_SAMPLE_LIMIT) {
+    return Array.from({ length: rowCount }, (_unused, index) => index);
+  }
+  const step = rowCount / WIDTH_SAMPLE_LIMIT;
+  return Array.from({ length: WIDTH_SAMPLE_LIMIT }, (_unused, index) => Math.floor(index * step));
+}
+
 function estimateWidths(columns: QueryColumn[], rows: CellValue[][]): Record<string, number> {
   const widths = defaultColumnWidths(columns);
-  const sampleCount = Math.min(rows.length, 60);
+  const samples = sampleRowIndexes(rows.length);
   for (let columnIndex = 0; columnIndex < columns.length; columnIndex += 1) {
     const column = columns[columnIndex];
     if (!column) continue;
     const key = columnKey(column, columnIndex);
     let best = widths[key] ?? 140;
-    for (let rowIndex = 0; rowIndex < sampleCount; rowIndex += 1) {
+    for (const rowIndex of samples) {
       const cell = rows[rowIndex]?.[columnIndex];
       if (!cell || cell.kind === "null") continue;
       const text =
@@ -313,6 +328,8 @@ interface GridRowProps {
   selected: boolean;
   rowState: "inserted" | "updated" | "deleted" | "none";
   editedColumns: Set<number> | null;
+  /** `true` only for the single row that owns the inline editor. */
+  isEditingRow: boolean;
   editTarget: CellEditTarget | null;
   editDraft: string;
   editError: string | null;
@@ -341,6 +358,7 @@ const GridRow = memo(function GridRow({
   selected,
   rowState,
   editedColumns,
+  isEditingRow,
   editTarget,
   editDraft,
   editError,
@@ -354,6 +372,7 @@ const GridRow = memo(function GridRow({
   onInspect,
 }: GridRowProps) {
   void stateKey;
+  void isEditingRow;
   return (
     <div
       role="row"
@@ -388,7 +407,7 @@ const GridRow = memo(function GridRow({
       {columnsWithKeys.map(({ column, key, index: columnIndex }) => {
         const value = row[columnIndex] ?? { kind: "null" };
         const width = columnWidths[key] ?? 140;
-        const isEditing = editTarget?.rowIndex === rowIndex && editTarget.columnIndex === columnIndex;
+        const isEditing = isEditingRow && editTarget?.columnIndex === columnIndex;
         return (
           <GridCell
             key={key}
@@ -418,6 +437,25 @@ const GridRow = memo(function GridRow({
 }, areGridRowsEqual);
 
 function areGridRowsEqual(previous: GridRowProps, next: GridRowProps): boolean {
+  // `editDraft`/`editError` are intentionally NOT compared: they change on every
+  // keystroke, and comparing them re-rendered every visible row while typing.
+  // Only the row that actually owns the editor (`isEditingRow`) needs to
+  // re-render, and it also receives the draft through the editor props.
+  if (previous.isEditingRow || next.isEditingRow) {
+    return (
+      previous.rowIndex === next.rowIndex &&
+      previous.row === next.row &&
+      previous.isEditingRow === next.isEditingRow &&
+      previous.editTarget?.columnIndex === next.editTarget?.columnIndex &&
+      previous.editDraft === next.editDraft &&
+      previous.editError === next.editError &&
+      previous.onDraftChange === next.onDraftChange &&
+      previous.onCommit === next.onCommit &&
+      previous.onCancel === next.onCancel &&
+      previous.onSetNull === next.onSetNull &&
+      previous.onSetEmpty === next.onSetEmpty
+    );
+  }
   return (
     previous.rowIndex === next.rowIndex &&
     previous.start === next.start &&
@@ -432,18 +470,9 @@ function areGridRowsEqual(previous: GridRowProps, next: GridRowProps): boolean {
     previous.selected === next.selected &&
     previous.rowState === next.rowState &&
     previous.editedColumns === next.editedColumns &&
-    previous.editDraft === next.editDraft &&
-    previous.editError === next.editError &&
     previous.onSelect === next.onSelect &&
     previous.onStartEdit === next.onStartEdit &&
-    previous.onDraftChange === next.onDraftChange &&
-    previous.onCommit === next.onCommit &&
-    previous.onCancel === next.onCancel &&
-    previous.onSetNull === next.onSetNull &&
-    previous.onSetEmpty === next.onSetEmpty &&
-    previous.onInspect === next.onInspect &&
-    (previous.editTarget?.rowIndex === next.editTarget?.rowIndex &&
-      previous.editTarget?.columnIndex === next.editTarget?.columnIndex)
+    previous.onInspect === next.onInspect
   );
 }
 
@@ -477,16 +506,30 @@ export function DataGrid({
     for (const column of columns) counts.set(column.name, (counts.get(column.name) ?? 0) + 1);
     return new Set(Array.from(counts.entries()).filter(([, count]) => count > 1).map(([name]) => name));
   }, [columns]);
-  const defaults = useMemo(() => estimateWidths(columns, rows), [columns, rows]);
-  const [columnWidths, setColumnWidths] = useState<Record<string, number>>(defaults);
+  // Widths are estimated once per column set (plus the first page of data), not
+  // per page: re-estimating on every fetch made columns jump while paging.
+  const columnSignature = useMemo(() => columnsWithKeys.map(({ key }) => key).join("|"), [columnsWithKeys]);
+  const measuredSignatureRef = useRef<string | null>(null);
+  const [columnWidths, setColumnWidths] = useState<Record<string, number>>(() => estimateWidths(columns, rows));
+  const defaults = useMemo(() => {
+    if (measuredSignatureRef.current === columnSignature) return columnWidths;
+    return estimateWidths(columns, rows);
+    // `columnWidths` is read as the previous state, not a dependency: including
+    // it would re-run on every manual resize.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [columnSignature, columns, rows]);
 
   useEffect(() => {
     setColumnWidths((previous) => {
       const next: Record<string, number> = {};
-      for (const { key } of columnsWithKeys) next[key] = previous[key] ?? defaults[key] ?? 140;
+      for (const { key } of columnsWithKeys) {
+        // A user-resized column always wins; otherwise fall back to the estimate.
+        next[key] = previous[key] ?? defaults[key] ?? 140;
+      }
       return next;
     });
-  }, [columnsWithKeys, defaults]);
+    measuredSignatureRef.current = columnSignature;
+  }, [columnsWithKeys, columnSignature, defaults]);
 
   const [editTarget, setEditTarget] = useState<CellEditTarget | null>(null);
   const [scrolling, setScrolling] = useState(false);
@@ -872,6 +915,7 @@ export function DataGrid({
                   selected={selected}
                   rowState={rowState}
                   editedColumns={editedColumnsByRow.get(virtualRow.index) ?? null}
+                  isEditingRow={editTarget?.rowIndex === virtualRow.index}
                   editTarget={editTarget}
                   editDraft={editDraft}
                   editError={editError}

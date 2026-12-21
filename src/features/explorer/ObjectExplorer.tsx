@@ -19,7 +19,7 @@ import {
   Unplug,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ipc } from "../../api/client";
 import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
@@ -269,6 +269,27 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
     useTabStore.getState().openQuery({ connectionId, database, sql });
   }, []);
 
+  // Stable handlers passed to the memoized tree nodes. Creating them inline
+  // invalidated every `DatabaseNode` on each parent render.
+  const handleToggleDatabase = useCallback(
+    (connectionId: string, database: string): void => {
+      void toggleDatabaseNode(connectionId, database);
+    },
+    [toggleDatabaseNode],
+  );
+
+  const handleOpenTable = useCallback(
+    (connectionId: string, database: string, table: string, mode: "data" | "structure"): void => {
+      if (mode === "data") useTabStore.getState().openTableData({ connectionId, database, table });
+      else useTabStore.getState().openTableStructure({ connectionId, database, table });
+    },
+    [],
+  );
+
+  const handleOpenView = useCallback((connectionId: string, database: string, view: string): void => {
+    useTabStore.getState().openTableData({ connectionId, database, table: view });
+  }, []);
+
   const handleRefreshConnection = useCallback(
     async (connectionId: string): Promise<void> => {
       invalidateConnection(connectionId);
@@ -374,13 +395,13 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
     }
   };
 
-  const openMenu = (event: React.MouseEvent, state: Omit<MenuState, "x" | "y">): void => {
+  const openMenu = useCallback((event: React.MouseEvent, state: Omit<MenuState, "x" | "y">): void => {
     event.preventDefault();
     event.stopPropagation();
     const x = Math.min(event.clientX, Math.max(8, window.innerWidth - MENU_WIDTH - 8));
     const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 120));
     setMenu({ ...state, x, y });
-  };
+  }, []);
 
   useEffect(() => {
     if (!menu) return;
@@ -697,31 +718,28 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
                       </div>
                     ) : (
                       cache.databases
-                        .filter((database) => isDatabaseVisible(database, cache, filterQuery))
-                        .map((database) => {
+                        .map((database) => ({
+                          database,
+                          visibility: databaseVisibility(database.name, cache, filterQuery),
+                        }))
+                        .filter((entry) => entry.visibility.visible)
+                        .map(({ database, visibility }) => {
                           const dbKey = `db:${connection.id}:${database.name}`;
-                          const dbOpen = Boolean(expanded[dbKey]) || (Boolean(filterQuery) && hasMatchingChild(database.name, cache, filterQuery));
+                          const dbOpen = Boolean(expanded[dbKey]) || visibility.hasMatchingChild;
                           const dbLoading = loadingKeys.has(`schema:${connection.id}:${database.name}`);
                           return (
                             <div key={database.name}>
                               <DatabaseNode
                                 connectionId={connection.id}
-                                connectionName={connection.name}
                                 database={database}
                                 expanded={dbOpen}
                                 loading={dbLoading}
                                 filterQuery={filterQuery}
                                 cache={cache}
-                                onToggle={() => void toggleDatabaseNode(connection.id, database.name)}
-                                onContextMenu={(event) => openMenu(event, { kind: "database", connectionId: connection.id, database: database.name, name: database.name })}
-                                onOpenTable={(table, mode) => {
-                                  if (mode === "data") useTabStore.getState().openTableData({ connectionId: connection.id, database: database.name, table });
-                                  else useTabStore.getState().openTableStructure({ connectionId: connection.id, database: database.name, table });
-                                }}
-                                onOpenView={(view) => useTabStore.getState().openTableData({ connectionId: connection.id, database: database.name, table: view })}
-                                onViewContext={(event, view) => openMenu(event, { kind: "view", connectionId: connection.id, database: database.name, name: view })}
-                                onTableContext={(event, table) => openMenu(event, { kind: "table", connectionId: connection.id, database: database.name, name: table })}
-                                onRoutineContext={(event, routine) => openMenu(event, { kind: "routine", connectionId: connection.id, database: database.name, name: routine })}
+                                onToggle={handleToggleDatabase}
+                                onContextMenu={openMenu}
+                                onOpenTable={handleOpenTable}
+                                onOpenView={handleOpenView}
                               />
                             </div>
                           );
@@ -860,64 +878,53 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   );
 }
 
-function isDatabaseVisible(database: DatabaseInfo, cache: NonNullable<ReturnType<typeof useConnectionStore.getState>["caches"][string]>, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  if (database.name.toLowerCase().includes(q)) return true;
-  const tables = cache.tables[database.name] ?? [];
-  const views = cache.views[database.name] ?? [];
-  const routines = cache.routines[database.name] ?? [];
-  return (
-    tables.some((table) => table.name.toLowerCase().includes(q)) ||
-    views.some((view) => view.name.toLowerCase().includes(q)) ||
-    routines.some((routine) => routine.name.toLowerCase().includes(q))
-  );
+type SchemaCacheEntry = NonNullable<ReturnType<typeof useConnectionStore.getState>["caches"][string]>;
+
+interface DatabaseVisibility {
+  visible: boolean;
+  hasMatchingChild: boolean;
 }
 
-function hasMatchingChild(database: string, cache: NonNullable<ReturnType<typeof useConnectionStore.getState>["caches"][string]>, query: string): boolean {
+/**
+ * One pass over a database's objects instead of two (`isDatabaseVisible` plus
+ * `hasMatchingChild` used to scan every table, view and routine twice per
+ * database on every keystroke).
+ */
+function databaseVisibility(database: string, cache: SchemaCacheEntry, query: string): DatabaseVisibility {
   const q = query.trim().toLowerCase();
-  if (!q) return false;
-  if (database.toLowerCase().includes(q)) return false;
-  const tables = cache.tables[database] ?? [];
-  const views = cache.views[database] ?? [];
-  const routines = cache.routines[database] ?? [];
-  return (
-    tables.some((table) => table.name.toLowerCase().includes(q)) ||
-    views.some((view) => view.name.toLowerCase().includes(q)) ||
-    routines.some((routine) => routine.name.toLowerCase().includes(q))
-  );
+  if (!q) return { visible: true, hasMatchingChild: false };
+  if (database.toLowerCase().includes(q)) return { visible: true, hasMatchingChild: false };
+  const hasMatch =
+    (cache.tables[database] ?? []).some((table) => table.name.toLowerCase().includes(q)) ||
+    (cache.views[database] ?? []).some((view) => view.name.toLowerCase().includes(q)) ||
+    (cache.routines[database] ?? []).some((routine) => routine.name.toLowerCase().includes(q));
+  return { visible: hasMatch, hasMatchingChild: hasMatch };
 }
 
 interface DatabaseNodeProps {
   connectionId: string;
-  connectionName: string;
   database: DatabaseInfo;
   expanded: boolean;
   loading: boolean;
   filterQuery: string;
-  cache: NonNullable<ReturnType<typeof useConnectionStore.getState>["caches"][string]>;
-  onToggle: () => void;
-  onContextMenu: (event: React.MouseEvent) => void;
-  onOpenTable: (table: string, mode: "data" | "structure") => void;
-  onOpenView: (view: string) => void;
-  onViewContext: (event: React.MouseEvent, view: string) => void;
-  onTableContext: (event: React.MouseEvent, table: string) => void;
-  onRoutineContext: (event: React.MouseEvent, routine: string) => void;
+  cache: SchemaCacheEntry;
+  onToggle: (connectionId: string, database: string) => void;
+  onOpenTable: (connectionId: string, database: string, table: string, mode: "data" | "structure") => void;
+  onOpenView: (connectionId: string, database: string, view: string) => void;
+  onContextMenu: (event: React.MouseEvent, target: { kind: "database" | "table" | "view" | "routine"; connectionId: string; database: string; name: string }) => void;
 }
 
-function DatabaseNode({
+const DatabaseNode = memo(function DatabaseNode({
+  connectionId,
   database,
   expanded,
   loading,
   filterQuery,
   cache,
   onToggle,
-  onContextMenu,
   onOpenTable,
   onOpenView,
-  onViewContext,
-  onTableContext,
-  onRoutineContext,
+  onContextMenu,
 }: DatabaseNodeProps) {
   const q = filterQuery.trim().toLowerCase();
   const tables = (cache.tables[database.name] ?? []).filter((table) => !q || table.name.toLowerCase().includes(q));
@@ -933,12 +940,14 @@ function DatabaseNode({
         data-testid={`database-row-${database.name}`}
         onClick={(event) => {
           event.stopPropagation();
-          onToggle();
+          onToggle(connectionId, database.name);
         }}
-        onContextMenu={onContextMenu}
+        onContextMenu={(event) =>
+          onContextMenu(event, { kind: "database", connectionId, database: database.name, name: database.name })
+        }
         onDoubleClick={(event) => {
           event.stopPropagation();
-          onToggle();
+          onToggle(connectionId, database.name);
         }}
         className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
       >
@@ -969,13 +978,15 @@ function DatabaseNode({
                   title={`${table.engine ?? "InnoDB"} · ${formatNumber(table.rowCount)} 行 · ${table.comment || "无注释"}`}
                   onClick={(event) => {
                     event.stopPropagation();
-                    onOpenTable(table.name, "data");
+                    onOpenTable(connectionId, database.name, table.name, "data");
                   }}
                   onDoubleClick={(event) => {
                     event.stopPropagation();
-                    onOpenTable(table.name, "data");
+                    onOpenTable(connectionId, database.name, table.name, "data");
                   }}
-                  onContextMenu={(event) => onTableContext(event, table.name)}
+                  onContextMenu={(event) =>
+                    onContextMenu(event, { kind: "table", connectionId, database: database.name, name: table.name })
+                  }
                   className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
                 >
                   <span className="w-4 shrink-0" />
@@ -994,13 +1005,15 @@ function DatabaseNode({
                   data-testid={`view-row-${view.name}`}
                   onClick={(event) => {
                     event.stopPropagation();
-                    onOpenView(view.name);
+                    onOpenView(connectionId, database.name, view.name);
                   }}
                   onDoubleClick={(event) => {
                     event.stopPropagation();
-                    onOpenView(view.name);
+                    onOpenView(connectionId, database.name, view.name);
                   }}
-                  onContextMenu={(event) => onViewContext(event, view.name)}
+                  onContextMenu={(event) =>
+                    onContextMenu(event, { kind: "view", connectionId, database: database.name, name: view.name })
+                  }
                   className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
                 >
                   <span className="w-4 shrink-0" />
@@ -1016,7 +1029,9 @@ function DatabaseNode({
                   role="treeitem"
                   title={routine.comment ?? routine.name}
                   onClick={(event) => event.stopPropagation()}
-                  onContextMenu={(event) => onRoutineContext(event, routine.name)}
+                  onContextMenu={(event) =>
+                    onContextMenu(event, { kind: "routine", connectionId, database: database.name, name: routine.name })
+                  }
                   className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
                 >
                   <span className="w-4 shrink-0" />
@@ -1034,7 +1049,7 @@ function DatabaseNode({
       ) : null}
     </div>
   );
-}
+});
 
 function GroupLabel({ label, count }: { label: string; count: number }) {
   return (

@@ -18,6 +18,7 @@ import { TableStructureView } from "./features/table-structure/TableStructureVie
 import { reportIpcError, syncInitialTheme, useAppStore } from "./stores/useAppStore";
 import { useConnectionStore } from "./stores/useConnectionStore";
 import { useTabStore, type QueryTab } from "./stores/useTabStore";
+import type { ConnectionStatus } from "./types/ipc";
 
 const MemoTableDataView = memo(TableDataView);
 const MemoTableStructureView = memo(TableStructureView);
@@ -82,15 +83,23 @@ export function App() {
     try {
       const list = await ipc.listConnections();
       setConnections(list);
-      const statusPairs = await Promise.all(
-        list.map(async (connection) => {
+      // Bounded concurrency: every profile was probed in parallel, which meant a
+      // handful of saved connections produced a burst of IPC calls before the
+      // workbench could render.
+      const statusPairs: Array<readonly [string, ConnectionStatus]> = [];
+      const queue = [...list];
+      const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const connection = queue.shift();
+          if (!connection) break;
           try {
-            return [connection.id, await ipc.getConnectionStatus({ connectionId: connection.id })] as const;
+            statusPairs.push([connection.id, await ipc.getConnectionStatus({ connectionId: connection.id })] as const);
           } catch {
-            return [connection.id, "disconnected"] as const;
+            statusPairs.push([connection.id, "disconnected"] as const);
           }
-        }),
-      );
+        }
+      });
+      await Promise.all(workers);
       for (const [id, status] of statusPairs) setStatus(id, status);
       const initial = list.find((item) => statusPairs.find(([id]) => id === item.id)?.[1] === "connected") ?? list[0];
       if (initial) selectConnection(initial.id);

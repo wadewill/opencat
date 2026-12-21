@@ -24,6 +24,10 @@ use crate::types::{
 /// into memory by accident.
 const DEFAULT_MAX_ROWS: u32 = 1_000;
 const MAX_MAX_ROWS: u32 = 1_000_000;
+/// Row caps alone do not bound memory: a single wide `TEXT`/`BLOB` row can be
+/// megabytes. Result sets are additionally truncated once the decoded payload
+/// exceeds this budget so one query can never exhaust the process.
+const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 const MYSQL_ERR_INTERRUPTED: u32 = 1317;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +239,7 @@ fn effective_max_rows(requested_max_rows: Option<u32>, statement: &str) -> u64 {
     }
 }
 
-/// Reports whether a statement is safe to execute for a read-only profile.
+/// Reports whether a script is safe to execute for a read-only profile.
 pub fn is_read_only_statement(statement: &str) -> bool {
     let statements = split_sql_statements(statement);
     if statements.is_empty() {
@@ -244,12 +248,22 @@ pub fn is_read_only_statement(statement: &str) -> bool {
     if statements.len() > 1 {
         return false;
     }
-    let trimmed = strip_leading_comments(statement).trim();
+    single_statement_is_read_only(&statements[0])
+}
+
+/// Classifies an already-split single statement. Callers that have already run
+/// `split_sql_statements` use this directly instead of paying for a second
+/// full scan of the script.
+pub fn single_statement_is_read_only(statement: &str) -> bool {
+    // `split_sql_statements` already rejects stacked statements, so a single
+    // trailing semicolon is just punctuation. Rejecting it made `SELECT 1;` —
+    // the most common way to write a query — unusable on read-only profiles.
+    let trimmed = strip_leading_comments(statement)
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     if trimmed.is_empty() {
         return true;
-    }
-    if trimmed.ends_with(';') {
-        return false;
     }
     let upper = strip_sql_literals_and_comments(trimmed).to_ascii_uppercase();
     if upper.contains("INTO OUTFILE")
@@ -599,6 +613,7 @@ async fn execute_single_statement(
         .collect::<Vec<_>>();
     let mut rows: Vec<Vec<crate::types::CellValue>> = Vec::new();
     let mut truncated = false;
+    let mut result_bytes = 0usize;
 
     if !columns.is_empty() {
         while let Some(row) = result
@@ -614,7 +629,13 @@ async fn execute_single_statement(
                 truncated = true;
                 break;
             }
-            rows.push(decode_row(&row));
+            let decoded = decode_row(&row);
+            result_bytes = result_bytes.saturating_add(approximate_row_bytes(&decoded));
+            rows.push(decoded);
+            if result_bytes >= MAX_RESULT_BYTES {
+                truncated = true;
+                break;
+            }
         }
     }
 
@@ -661,6 +682,26 @@ fn query_column_from_column(column: &Column) -> QueryColumn {
     crate::mysql_codec::query_column_from_column(column)
 }
 
+/// Cheap upper-bound estimate of a decoded row's heap footprint. Used only to
+/// enforce the result-set byte budget, so exactness is not required.
+fn approximate_row_bytes(row: &[crate::types::CellValue]) -> usize {
+    const CELL_OVERHEAD: usize = 48;
+    row.iter()
+        .map(|cell| {
+            CELL_OVERHEAD
+                + match cell {
+                    crate::types::CellValue::Text { value }
+                    | crate::types::CellValue::Number { value }
+                    | crate::types::CellValue::Json { value } => value.len(),
+                    crate::types::CellValue::Bytes { hex, preview, .. } => {
+                        hex.len() + preview.len()
+                    }
+                    crate::types::CellValue::Null | crate::types::CellValue::Bool { .. } => 0,
+                }
+        })
+        .sum()
+}
+
 struct QueryGuard {
     registry: std::sync::Arc<ActiveQueryRegistry>,
     query_id: String,
@@ -688,6 +729,30 @@ pub async fn execute_multi_query_on(
 
     let started_all = Instant::now();
     let config = manager.get_connection(&request.connection_id).await?;
+
+    // Reject blocked statements before touching the pool: the previous order
+    // acquired a connection and issued `USE <schema>` first, so a rejected write
+    // still cost a checkout plus a round trip.
+    let read_only_blocked = config.read_only
+        && statements
+            .iter()
+            .any(|statement| !single_statement_is_read_only(statement));
+    if read_only_blocked {
+        let error = AppError::read_only(format!(
+            "Connection '{}' is configured as read-only; write statements are blocked",
+            config.name
+        ));
+        record_query_history(
+            manager,
+            &request,
+            started_all.elapsed().as_millis() as u64,
+            0,
+            Some(&error),
+        )
+        .await;
+        return Err(error);
+    }
+
     let mut conn = manager.get_conn(&request.connection_id).await?;
     let mysql_conn_id = conn.id();
     let registry = manager.active_queries();
@@ -710,25 +775,6 @@ pub async fn execute_multi_query_on(
         conn.query_drop(format!("USE {quoted}"))
             .await
             .map_err(|error| map_query_error(error, &registry, &request.query_id))?;
-    }
-    let read_only_blocked = config.read_only
-        && statements
-            .iter()
-            .any(|statement| !is_read_only_statement(statement));
-    if read_only_blocked {
-        let error = AppError::read_only(format!(
-            "Connection '{}' is configured as read-only; write statements are blocked",
-            config.name
-        ));
-        record_query_history(
-            manager,
-            &request,
-            started_all.elapsed().as_millis() as u64,
-            0,
-            Some(&error),
-        )
-        .await;
-        return Err(error);
     }
 
     let timeout_ms = request.timeout_ms.filter(|value| *value > 0);
@@ -928,7 +974,7 @@ mod tests {
     fn rejects_stacked_comments_file_writes_and_locking_reads() {
         for unsafe_sql in [
             "SELECT 1; DELETE FROM users",
-            "SELECT 1;",
+            "SELECT 1; SELECT 2",
             "SELECT * FROM users INTO OUTFILE '/tmp/x'",
             "SELECT * FROM users INTO DUMPFILE '/tmp/x'",
             "SELECT * FROM users FOR UPDATE",
@@ -955,6 +1001,10 @@ mod tests {
         }
         for safe_sql in [
             "SELECT 1",
+            // A single trailing semicolon is punctuation, not a stacked
+            // statement: it must stay usable on read-only profiles.
+            "SELECT 1;",
+            "SHOW TABLES;",
             "  SELECT 'DELETE FROM users' AS harmless",
             "SELECT id FROM users -- trailing note",
             "SHOW CREATE TABLE users",

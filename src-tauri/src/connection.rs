@@ -124,7 +124,9 @@ impl ActiveQueryRegistry {
 
 struct LiveConnection {
     pool: Pool,
-    config: ConnectionConfig,
+    /// Shared so `get_conn` can read the cached profile without cloning the
+    /// password on every checkout.
+    config: Arc<ConnectionConfig>,
     status: ConnectionStatus,
 }
 
@@ -140,12 +142,20 @@ impl fmt::Debug for LiveConnection {
     }
 }
 
+/// How long a successfully probed pooled connection is trusted without another
+/// round trip. Rapid interactions (paging, sorting, re-running) all reuse the
+/// same pool within a few seconds, so probing every checkout doubled the
+/// latency of every command for no extra safety.
+const PING_REUSE_WINDOW: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 pub struct ConnectionManager {
     connections: RwLock<HashMap<String, LiveConnection>>,
     transient_statuses: RwLock<HashMap<String, ConnectionStatus>>,
     storage: StorageService,
     active_queries: Arc<ActiveQueryRegistry>,
+    /// Last time each connection's pool was successfully probed.
+    last_probe: StdRwLock<HashMap<String, Instant>>,
 }
 
 impl ConnectionManager {
@@ -155,7 +165,30 @@ impl ConnectionManager {
             transient_statuses: RwLock::new(HashMap::new()),
             storage,
             active_queries,
+            last_probe: StdRwLock::new(HashMap::new()),
         }
+    }
+
+    fn probe_is_fresh(&self, connection_id: &str) -> bool {
+        self.last_probe
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(connection_id)
+            .is_some_and(|at| at.elapsed() < PING_REUSE_WINDOW)
+    }
+
+    fn mark_probed(&self, connection_id: &str) {
+        self.last_probe
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(connection_id.to_string(), Instant::now());
+    }
+
+    fn clear_probe(&self, connection_id: &str) {
+        self.last_probe
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(connection_id);
     }
 
     pub fn active_queries(&self) -> Arc<ActiveQueryRegistry> {
@@ -182,6 +215,7 @@ impl ConnectionManager {
             };
             if let Some(live) = was_live {
                 self.active_queries.invalidate_connection(connection_id);
+                self.clear_probe(connection_id);
                 tokio::spawn(async move {
                     let _ = live.pool.disconnect().await;
                 });
@@ -194,10 +228,12 @@ impl ConnectionManager {
                                 connection_id.to_string(),
                                 LiveConnection {
                                     pool,
-                                    config: fresh_config,
+                                    config: Arc::new(fresh_config),
                                     status: ConnectionStatus::Connected,
                                 },
                             );
+                            drop(connections);
+                            self.mark_probed(connection_id);
                             self.clear_transient_status(connection_id).await;
                         }
                         Err(_) => {
@@ -275,6 +311,9 @@ impl ConnectionManager {
         let config = self.storage.get_connection(connection_id).await?;
         self.set_transient_status(connection_id, ConnectionStatus::Connecting)
             .await;
+        // A failed connect must not leave a stale "recently probed" marker for
+        // a pool that is about to be replaced.
+        self.clear_probe(connection_id);
 
         let (pool, conn) = match acquire_connection(&config).await {
             Ok(result) => result,
@@ -299,7 +338,7 @@ impl ConnectionManager {
                 connection_id.to_string(),
                 LiveConnection {
                     pool,
-                    config,
+                    config: Arc::new(config),
                     status: ConnectionStatus::Connected,
                 },
             )
@@ -307,12 +346,14 @@ impl ConnectionManager {
         if let Some(old) = old {
             spawn_pool_disconnect(old.pool);
         }
+        self.mark_probed(connection_id);
         self.clear_transient_status(connection_id).await;
         Ok(ConnectionStatus::Connected)
     }
 
     pub async fn disconnect_connection(&self, connection_id: &str) -> AppResult<()> {
         self.active_queries.invalidate_connection(connection_id);
+        self.clear_probe(connection_id);
         let live = {
             let mut connections = self.connections.write().await;
             connections.remove(connection_id)
@@ -339,9 +380,11 @@ impl ConnectionManager {
         // cached copy. A profile edited concurrently (or saved before the
         // live pool entry was rebuilt) must never keep serving stale host,
         // credentials, database, SSL, timeout, or read-only configuration.
+        // `StorageService` serves this from its decrypted in-memory cache, so
+        // the comparison is cheap (no key-file read, no AES round trip).
         let config = match self.storage.get_connection(connection_id).await {
             Ok(config) => {
-                if config != cached_config {
+                if config != *cached_config {
                     self.rebuild_live_connection(&config).await?;
                     if let Some((fresh_pool, _)) = self.existing_pool(connection_id).await {
                         pool = fresh_pool;
@@ -349,15 +392,23 @@ impl ConnectionManager {
                 }
                 config
             }
-            Err(_) => cached_config,
+            Err(_) => (*cached_config).clone(),
         };
 
         match with_timeout(Duration::from_secs(timeout_secs(&config)), pool.get_conn()).await {
             Ok(Ok(mut conn)) => {
+                // `PoolOpts::with_reset_connection(true)` replays the pool setup
+                // commands (`SET NAMES`, `sql_mode`, `USE <default db>`) on every
+                // checkout, so a fresh probe is only needed when the pool has not
+                // been validated recently.
+                if self.probe_is_fresh(connection_id) {
+                    return Ok(conn);
+                }
                 let ping =
                     with_timeout(Duration::from_secs(timeout_secs(&config)), conn.ping()).await;
                 match ping {
                     Ok(Ok(())) => {
+                        self.mark_probed(connection_id);
                         // Defensive guard for older servers where setup commands
                         // are not replayed after COM_RESET_CONNECTION.
                         if let Some(database) = config
@@ -384,7 +435,7 @@ impl ConnectionManager {
         }
     }
 
-    async fn existing_pool(&self, connection_id: &str) -> Option<(Pool, ConnectionConfig)> {
+    async fn existing_pool(&self, connection_id: &str) -> Option<(Pool, Arc<ConnectionConfig>)> {
         let connections = self.connections.read().await;
         connections
             .get(connection_id)
@@ -421,7 +472,7 @@ impl ConnectionManager {
                 config.id.clone(),
                 LiveConnection {
                     pool,
-                    config: config.clone(),
+                    config: Arc::new(config.clone()),
                     status: ConnectionStatus::Connected,
                 },
             )
@@ -429,6 +480,7 @@ impl ConnectionManager {
         if let Some(old) = old {
             spawn_pool_disconnect(old.pool);
         }
+        self.mark_probed(&config.id);
         self.clear_transient_status(&config.id).await;
         Ok(conn)
     }
@@ -451,10 +503,12 @@ impl ConnectionManager {
                     config.id.clone(),
                     LiveConnection {
                         pool,
-                        config: config.clone(),
+                        config: Arc::new(config.clone()),
                         status: ConnectionStatus::Connected,
                     },
                 );
+                drop(connections);
+                self.mark_probed(&config.id);
                 self.clear_transient_status(&config.id).await;
                 Ok(())
             }
@@ -467,7 +521,7 @@ impl ConnectionManager {
     }
 
     pub async fn kill_query(&self, connection_id: &str, mysql_conn_id: u32) -> AppResult<()> {
-        let (pool, _config) = self.existing_pool(connection_id).await.ok_or_else(|| {
+        let (_pool, config) = self.existing_pool(connection_id).await.ok_or_else(|| {
             AppError::connection_failed(
                 format!("Connection '{connection_id}' is not connected"),
                 None,
@@ -475,11 +529,20 @@ impl ConnectionManager {
             )
         })?;
         let timeout_duration = Duration::from_secs(10);
-        let mut killer = acquire_from_pool(&pool, timeout_duration).await?;
         let sql = format!("KILL QUERY {}", mysql_conn_id);
+        // A dedicated connection is used instead of a pooled one: when the pool
+        // is saturated by long-running queries, `pool.get_conn()` would block
+        // (or time out) and the cancel request would never reach the server.
+        let mut killer = match with_timeout(timeout_duration, Conn::new(build_opts(&config)?)).await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(error)) => return Err(map_connect_error(error)),
+            Err(_) => return Err(connect_timeout_error()),
+        };
         mysql_async::prelude::Queryable::query_drop(&mut killer, sql)
             .await
             .map_err(|error| map_mysql_error(error, "query"))?;
+        let _ = killer.disconnect().await;
         Ok(())
     }
 

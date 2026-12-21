@@ -22,7 +22,7 @@ use crate::error::{AppError, AppResult};
 use crate::mysql_codec::{
     decode_cell, numeric_literal_to_json, quote_ident, try_format_sql_literal,
 };
-use crate::query::{is_read_only_statement, split_sql_statements};
+use crate::query::{single_statement_is_read_only, split_sql_statements};
 use crate::types::{CellValue, ExportFormat, ExportRequest, ExportResponse, ExportSource};
 
 const DEFAULT_EXPORT_ROWS: u64 = 100_000;
@@ -38,38 +38,61 @@ pub struct ExportTable {
     pub truncated: bool,
 }
 
-fn guard_formula_text(value: &str) -> String {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
-        format!("'{value}")
-    } else {
-        value.to_string()
+fn push_guarded_formula_text(out: &mut Vec<u8>, value: &str) {
+    match value.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => {
+            out.push(b'\'');
+            out.extend_from_slice(value.as_bytes());
+        }
+        Some(_) => out.extend_from_slice(value.as_bytes()),
+        None => {}
     }
 }
 
-fn csv_escape(value: &str) -> String {
-    // RFC 4180 field escaping; keeps streaming output independent of the csv
-    // crate's per-writer buffering.
-    if value.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+fn guard_formula_text(value: &str) -> String {
+    let mut out = Vec::with_capacity(value.len() + 1);
+    push_guarded_formula_text(&mut out, value);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Appends an RFC 4180 escaped field directly to `out`.
+///
+/// The previous helpers allocated a `String` per field and a `Vec<u8>` per row,
+/// which meant two allocations per cell on a million-row export. Escaping works
+/// on bytes: the characters that need quoting are all ASCII, and UTF-8 is
+/// self-synchronising, so byte scanning cannot split a code point.
+fn push_csv_field(out: &mut Vec<u8>, value: &[u8]) {
+    if value
+        .iter()
+        .any(|byte| matches!(byte, b',' | b'"' | b'\r' | b'\n'))
+    {
+        out.push(b'"');
+        for byte in value {
+            if *byte == b'"' {
+                out.push(b'"');
+            }
+            out.push(*byte);
+        }
+        out.push(b'"');
     } else {
-        value.to_string()
+        out.extend_from_slice(value);
     }
+}
+
+fn push_csv_record(out: &mut Vec<u8>, fields: &[String]) {
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        push_csv_field(out, field.as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 fn csv_record(fields: &[String]) -> Vec<u8> {
-    let mut line = String::new();
-    for (index, field) in fields.iter().enumerate() {
-        if index > 0 {
-            line.push(',');
-        }
-        line.push_str(&csv_escape(field));
-    }
-    line.push_str("\r\n");
-    line.into_bytes()
+    let mut line = Vec::with_capacity(fields.len() * 16);
+    push_csv_record(&mut line, fields);
+    line
 }
 
 fn validate_null_as(null_as: Option<&str>) -> AppResult<String> {
@@ -110,6 +133,10 @@ fn validate_table_name(table_name: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
+/// Produces deterministic, collision-free JSON object keys.
+///
+/// A duplicate column `id` becomes `id_2`; if `id_2` is itself a real column
+/// name the suffix keeps advancing until it is free.
 fn unique_json_keys(columns: &[String]) -> Vec<String> {
     let mut counts = std::collections::HashMap::<String, usize>::new();
     let mut used = HashSet::<String>::new();
@@ -120,33 +147,36 @@ fn unique_json_keys(columns: &[String]) -> Vec<String> {
         } else {
             column.clone()
         };
-        let count = counts.entry(base.clone()).or_insert(0);
-        *count += 1;
-        let candidate = if *count == 1 {
+        let seen = counts.entry(base.clone()).or_insert(0);
+        *seen += 1;
+        let mut suffix = *seen;
+        let mut candidate = if suffix == 1 {
             base.clone()
         } else {
-            format!("{base}_{count}")
+            format!("{base}_{suffix}")
         };
-        let mut final_key = candidate.clone();
-        let mut suffix = *count;
-        while used.contains(&final_key) {
+        while used.contains(&candidate) {
             suffix += 1;
-            final_key = format!("{base}_{suffix}");
+            candidate = format!("{base}_{suffix}");
         }
-        used.insert(final_key.clone());
-        keys.push(final_key);
+        used.insert(candidate.clone());
+        keys.push(candidate);
     }
     keys
 }
 
-fn cell_to_csv(cell: &CellValue, null_as: &str) -> String {
+fn push_cell_csv(out: &mut Vec<u8>, cell: &CellValue, null_as: &str) {
     match cell {
-        CellValue::Null => guard_formula_text(null_as),
-        CellValue::Text { value } => guard_formula_text(value),
-        CellValue::Json { value } => guard_formula_text(value),
-        CellValue::Number { value } => value.clone(),
-        CellValue::Bool { value } => value.to_string(),
-        CellValue::Bytes { hex, .. } => format!("0x{hex}"),
+        CellValue::Null => push_guarded_formula_text(out, null_as),
+        CellValue::Text { value } | CellValue::Json { value } => {
+            push_guarded_formula_text(out, value)
+        }
+        CellValue::Number { value } => out.extend_from_slice(value.as_bytes()),
+        CellValue::Bool { value } => out.extend_from_slice(if *value { b"true" } else { b"false" }),
+        CellValue::Bytes { hex, .. } => {
+            out.extend_from_slice(b"0x");
+            out.extend_from_slice(hex.as_bytes());
+        }
     }
 }
 
@@ -176,87 +206,60 @@ fn check_cell_budget(cell: &CellValue) -> AppResult<()> {
     Ok(())
 }
 
+/// Renders a whole table in memory using the same streaming writers that back
+/// `export_query_result_on`, so there is exactly one implementation of each
+/// format. Previously these helpers duplicated the format logic (and the JSON
+/// variant was pretty-printed while the real export was compact), which made
+/// the two paths drift.
+fn render_table_in_memory(
+    format: ExportFormat,
+    table: &ExportTable,
+    table_name: &str,
+    include_headers: bool,
+    null_as: Option<&str>,
+) -> AppResult<Vec<u8>> {
+    let null_as = validate_null_as(null_as)?;
+    let mut context = ExportContext::new(
+        format,
+        &table.columns,
+        table_name,
+        include_headers,
+        &null_as,
+    )?;
+    let mut sink = ExportSink::new(None, u64::MAX)?;
+    context.write_start(&mut sink)?;
+    for row in &table.rows {
+        validate_result_set_row(row)?;
+        context.write_row(&mut sink, row)?;
+    }
+    context.write_end(&mut sink)?;
+    let (bytes, _written) = sink.finish()?;
+    Ok(bytes)
+}
+
 /// Renders a result table as CSV text with a UTF-8 BOM.
 pub fn render_csv(
     table: &ExportTable,
     include_headers: bool,
     null_as: Option<&str>,
 ) -> AppResult<Vec<u8>> {
-    let null_text = validate_null_as(null_as)?;
-    let mut output = Vec::new();
-    output.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-    if include_headers {
-        let headers = table
-            .columns
-            .iter()
-            .map(|column| guard_formula_text(column))
-            .collect::<Vec<_>>();
-        output.extend_from_slice(&csv_record(&headers));
-    }
-    for row in &table.rows {
-        let record: Vec<String> = row
-            .iter()
-            .map(|cell| cell_to_csv(cell, &null_text))
-            .collect();
-        output.extend_from_slice(&csv_record(&record));
-    }
-    Ok(output)
+    render_table_in_memory(
+        ExportFormat::Csv,
+        table,
+        "exported_rows",
+        include_headers,
+        null_as,
+    )
 }
 
-/// Renders a result table as a pretty-printed JSON array of objects.
+/// Renders a result table as a JSON array of objects.
 pub fn render_json(table: &ExportTable) -> AppResult<Vec<u8>> {
-    let keys = unique_json_keys(&table.columns);
-    let mut output = String::from("[");
-    for row in &table.rows {
-        if output.len() > 1 {
-            output.push(',');
-        }
-        output.push('{');
-        for (index, key) in keys.iter().enumerate() {
-            if index > 0 {
-                output.push(',');
-            }
-            output.push_str(&escape_json_string_for_output(key));
-            output.push(':');
-            let cell = row.get(index).unwrap_or(&CellValue::Null);
-            output.push_str(
-                &serde_json::to_string(&cell_to_json(cell)).map_err(|error| {
-                    AppError::export_failed(format!("Failed to serialize JSON cell: {error}"))
-                })?,
-            );
-        }
-        output.push('}');
-    }
-    output.push(']');
-    Ok(output.into_bytes())
+    render_table_in_memory(ExportFormat::Json, table, "exported_rows", true, None)
 }
 
 /// Renders a result table as SQL INSERT statements.
 pub fn render_sql_insert(table: &ExportTable, table_name: &str) -> AppResult<Vec<u8>> {
-    let table_name = validate_table_name(table_name)?;
-    let quoted_table = quote_ident(&table_name)?;
-    let mut column_parts = Vec::with_capacity(table.columns.len());
-    for column in &table.columns {
-        column_parts.push(quote_ident(column)?);
-    }
-    let column_list = column_parts.join(", ");
-    let mut output = String::new();
-    for row in &table.rows {
-        let values = table
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(index, _column)| {
-                try_format_sql_literal(row.get(index).unwrap_or(&CellValue::Null))
-            })
-            .collect::<AppResult<Vec<_>>>()?
-            .join(", ");
-        output.push_str(&format!(
-            "INSERT INTO {} ({}) VALUES ({});\n",
-            quoted_table, column_list, values
-        ));
-    }
-    Ok(output.into_bytes())
+    render_table_in_memory(ExportFormat::SqlInsert, table, table_name, true, None)
 }
 
 pub fn render_export(
@@ -266,11 +269,7 @@ pub fn render_export(
     include_headers: bool,
     null_as: Option<&str>,
 ) -> AppResult<Vec<u8>> {
-    match format {
-        ExportFormat::Csv => render_csv(table, include_headers, null_as),
-        ExportFormat::Json => render_json(table),
-        ExportFormat::SqlInsert => render_sql_insert(table, table_name),
-    }
+    render_table_in_memory(format, table, table_name, include_headers, null_as)
 }
 
 fn validate_destination(path: &Path, explicit_overwrite: bool) -> AppResult<Option<PathBuf>> {
@@ -461,6 +460,10 @@ struct ExportContext {
     csv_header: Option<Vec<u8>>,
     sql_header: Option<(String, String)>,
     row_count: u64,
+    /// Reusable per-row output buffer.
+    line: Vec<u8>,
+    /// Reusable per-field scratch buffer (CSV escaping).
+    field: Vec<u8>,
 }
 
 impl ExportContext {
@@ -502,6 +505,8 @@ impl ExportContext {
             csv_header,
             sql_header,
             row_count: 0,
+            line: Vec::with_capacity(256),
+            field: Vec::with_capacity(64),
         })
     }
 
@@ -530,66 +535,75 @@ impl ExportContext {
         for cell in row {
             check_cell_budget(cell)?;
         }
+        // `line` is reused across rows so a large export performs one allocation
+        // per export instead of one per cell.
+        let mut line = std::mem::take(&mut self.line);
+        line.clear();
         match self.format {
             ExportFormat::Csv => {
-                let record = self
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _column)| {
-                        cell_to_csv(row.get(index).unwrap_or(&CellValue::Null), &self.null_as)
-                    })
-                    .collect::<Vec<_>>();
-                sink.write_all(&csv_record(&record))
+                let mut field = std::mem::take(&mut self.field);
+                for index in 0..self.columns.len() {
+                    if index > 0 {
+                        line.push(b',');
+                    }
+                    field.clear();
+                    push_cell_csv(
+                        &mut field,
+                        row.get(index).unwrap_or(&CellValue::Null),
+                        &self.null_as,
+                    );
+                    push_csv_field(&mut line, &field);
+                }
+                self.field = field;
+                line.extend_from_slice(b"\r\n");
+                sink.write_all(&line)?;
             }
             ExportFormat::Json => {
-                let mut object = String::from("{");
+                line.push(b'{');
                 for (index, key) in self.json_keys.iter().enumerate() {
                     if index > 0 {
-                        object.push(',');
+                        line.push(b',');
                     }
-                    object.push_str(&escape_json_string_for_output(key));
-                    object.push(':');
+                    line.extend_from_slice(escape_json_string_for_output(key).as_bytes());
+                    line.push(b':');
                     let cell = row.get(index).unwrap_or(&CellValue::Null);
-                    object.push_str(&serde_json::to_string(&cell_to_json(cell)).map_err(
-                        |error| {
-                            AppError::export_failed(format!(
-                                "Failed to serialize JSON cell: {error}"
-                            ))
-                        },
-                    )?);
+                    let rendered = serde_json::to_string(&cell_to_json(cell)).map_err(|error| {
+                        AppError::export_failed(format!("Failed to serialize JSON cell: {error}"))
+                    })?;
+                    line.extend_from_slice(rendered.as_bytes());
                 }
-                object.push('}');
+                line.push(b'}');
                 if self.row_count > 0 {
                     sink.write_all(b",")?;
                 }
-                sink.write_all(object.as_bytes())?;
+                sink.write_all(&line)?;
                 self.row_count += 1;
-                Ok(())
             }
             ExportFormat::SqlInsert => {
                 let (quoted_table, column_list) = self
                     .sql_header
                     .as_ref()
                     .ok_or_else(|| AppError::invalid_input("SQL export table name is invalid"))?;
-                let values = self
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(index, _column)| {
-                        try_format_sql_literal(row.get(index).unwrap_or(&CellValue::Null))
-                    })
-                    .collect::<AppResult<Vec<_>>>()?
-                    .join(", ");
-                let statement = format!(
-                    "INSERT INTO {} ({}) VALUES ({});\n",
-                    quoted_table, column_list, values
-                );
-                sink.write_all(statement.as_bytes())?;
+                line.extend_from_slice(b"INSERT INTO ");
+                line.extend_from_slice(quoted_table.as_bytes());
+                line.extend_from_slice(b" (");
+                line.extend_from_slice(column_list.as_bytes());
+                line.extend_from_slice(b") VALUES (");
+                for index in 0..self.columns.len() {
+                    if index > 0 {
+                        line.extend_from_slice(b", ");
+                    }
+                    let literal =
+                        try_format_sql_literal(row.get(index).unwrap_or(&CellValue::Null))?;
+                    line.extend_from_slice(literal.as_bytes());
+                }
+                line.extend_from_slice(b");\n");
+                sink.write_all(&line)?;
                 self.row_count += 1;
-                Ok(())
             }
         }
+        self.line = line;
+        Ok(())
     }
 
     fn write_end(&self, sink: &mut ExportSink) -> AppResult<()> {
@@ -641,28 +655,6 @@ impl Drop for ExportCancellation {
         if let Some(query_id) = self.query_id.as_deref() {
             self.registry.unregister(query_id);
         }
-    }
-}
-
-fn table_from_result_set(
-    columns: Vec<String>,
-    rows: Vec<Vec<CellValue>>,
-    truncated: bool,
-    max_rows: u64,
-) -> ExportTable {
-    let mut limited_rows = Vec::new();
-    let mut limited_truncated = truncated;
-    for row in rows {
-        if limited_rows.len() as u64 >= max_rows {
-            limited_truncated = true;
-            break;
-        }
-        limited_rows.push(row);
-    }
-    ExportTable {
-        columns,
-        rows: limited_rows,
-        truncated: limited_truncated,
     }
 }
 
@@ -748,7 +740,6 @@ pub async fn export_query_result_on(
     }) = &request.source
     {
         validate_query_column_names(columns)?;
-        let table = table_from_result_set(columns.clone(), rows.clone(), *truncated, max_rows);
         let table_name = match request
             .table_name
             .as_deref()
@@ -762,42 +753,55 @@ pub async fn export_query_result_on(
         };
         let mut context = ExportContext::new(
             request.format,
-            &table.columns,
+            columns,
             &table_name,
             request.include_headers,
             &null_as,
         )?;
         let mut sink = ExportSink::new(destination.as_deref(), MAX_EXPORT_BYTES)?;
         context.write_start(&mut sink)?;
-        for row in &table.rows {
+        // Stream the borrowed rows instead of cloning the whole result set into
+        // a second `ExportTable` (the old path doubled peak memory for a
+        // million-row export).
+        let mut row_count = 0u64;
+        let mut limited_truncated = *truncated;
+        for row in rows {
+            if row_count >= max_rows {
+                limited_truncated = true;
+                break;
+            }
             validate_result_set_row(row)?;
             context.write_row(&mut sink, row)?;
+            row_count += 1;
         }
         context.write_end(&mut sink)?;
         let (_bytes, bytes_written) = sink.finish()?;
-        let row_count = table.rows.len() as u64;
         return Ok(ExportResponse {
             format: request.format,
             destination_path: export_display_destination(destination.as_deref()),
             bytes_written,
             row_count,
-            truncated: table.truncated,
+            truncated: limited_truncated,
             message: export_message(destination.as_deref(), row_count),
         });
     }
 
     let (sql, sql_for_inference) = extract_export_sql(&request)?;
     let config = manager.get_connection(&request.connection_id).await?;
-    if config.read_only && !is_read_only_statement(&sql) {
-        return Err(AppError::read_only(
-            "Read-only connections cannot execute write-bearing exports",
-        ));
-    }
+    // Classify once, before acquiring a pooled connection, so a rejected export
+    // costs no checkout and no round trip.
     let statements = split_sql_statements(&sql);
-    if statements.len() != 1 || !is_read_only_statement(&statements[0]) {
+    let Some(statement) = statements.as_slice().first() else {
         return Err(AppError::invalid_input(
-            "Export SQL must be a read-only SELECT/SHOW statement",
+            "Export SQL must be a single read-only SELECT/SHOW statement",
         ));
+    };
+    if statements.len() != 1 || !single_statement_is_read_only(statement) {
+        return Err(if config.read_only {
+            AppError::read_only("Read-only connections cannot execute write-bearing exports")
+        } else {
+            AppError::invalid_input("Export SQL must be a read-only SELECT/SHOW statement")
+        });
     }
     let configured_table = request
         .table_name

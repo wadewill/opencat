@@ -83,8 +83,12 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   readOnlyRef.current = readOnly;
 
   const theme = useAppStore((state) => state.theme);
-  const caches = useConnectionStore((state) => state.caches);
+  // Subscribe to this connection's cache only: selecting the whole `caches` map
+  // re-rendered every open editor whenever any schema list changed.
+  const cache = useConnectionStore((state) => state.caches[connectionId]);
   const [columnsByTable, setColumnsByTable] = useState<Record<string, string[]>>({});
+  /** Tables whose columns were already requested, so the effect cannot loop. */
+  const requestedColumnsRef = useRef<Set<string>>(new Set());
 
   useImperativeHandle(ref, () => ({
     getSelection: () => {
@@ -98,7 +102,6 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
 
   const schema = useMemo<SQLNamespace>(() => {
     const namespace: Record<string, Record<string, string[]>> = {};
-    const cache = caches[connectionId];
     if (!cache) return {};
     const databases = cache.databases?.map((item) => item.name) ?? Object.keys(cache.tables);
     for (const db of databases) {
@@ -109,42 +112,55 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
       namespace[db] = tableMap;
     }
     return namespace;
-  }, [caches, columnsByTable, connectionId]);
+  }, [cache, columnsByTable]);
 
   useEffect(() => {
-    if (!active) return;
-    const cache = caches[connectionId];
-    if (!cache) return;
+    if (!active || !cache) return;
     let cancelled = false;
     const targetSchemas = database ? [database] : (cache.databases?.map((item) => item.name) ?? Object.keys(cache.tables));
     const pending: Array<{ schema: string; table: string }> = [];
     for (const db of targetSchemas) {
       for (const table of cache.tables[db] ?? []) {
-        if (!columnsByTable[`${db}.${table.name}`]) pending.push({ schema: db, table: table.name });
+        const key = `${db}.${table.name}`;
+        if (requestedColumnsRef.current.has(key)) continue;
+        requestedColumnsRef.current.add(key);
+        pending.push({ schema: db, table: table.name });
       }
     }
     if (pending.length === 0) return;
-    void Promise.all(
-      pending.map(async ({ schema: db, table }) => {
+    // Bounded concurrency: opening a schema with hundreds of tables used to fire
+    // hundreds of `get_table_structure` calls at once (each of which issues
+    // several INFORMATION_SCHEMA queries), stalling the backend for other tabs.
+    const queue = [...pending];
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      const results: Array<{ key: string; columns: string[] }> = [];
+      while (queue.length > 0) {
+        const next = queue.shift();
+        if (!next) break;
         try {
-          const structure = await ipc.getTableStructure({ connectionId, schema: db, table });
-          return { key: `${db}.${table}`, columns: structure.columns.map((column) => column.name) };
+          const structure = await ipc.getTableStructure({ connectionId, schema: next.schema, table: next.table });
+          results.push({ key: `${next.schema}.${next.table}`, columns: structure.columns.map((column) => column.name) });
         } catch {
-          return null;
+          // Column hints are optional; a failed lookup just means no completion
+          // for that table.
         }
-      }),
-    ).then((entries) => {
+      }
+      return results;
+    });
+    void Promise.all(workers).then((batches) => {
       if (cancelled) return;
       setColumnsByTable((previous) => {
         const next = { ...previous };
-        for (const entry of entries) if (entry) next[entry.key] = entry.columns;
+        for (const batch of batches) {
+          for (const entry of batch) next[entry.key] = entry.columns;
+        }
         return next;
       });
     });
     return () => {
       cancelled = true;
     };
-  }, [active, caches, columnsByTable, connectionId, database]);
+  }, [active, cache, connectionId, database]);
 
   useEffect(() => {
     if (!hostRef.current) return;

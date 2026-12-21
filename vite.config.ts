@@ -27,6 +27,26 @@ export default defineConfig({
     target: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome105" : "safari13",
     minify: process.env.TAURI_ENV_DEBUG ? false : "esbuild",
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    // Split the heavy, rarely-changing dependencies so the app shell can be
+    // parsed (and cached) independently of the editor and icon set.
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          codemirror: [
+            "@codemirror/autocomplete",
+            "@codemirror/commands",
+            "@codemirror/lang-sql",
+            "@codemirror/language",
+            "@codemirror/state",
+            "@codemirror/theme-one-dark",
+            "@codemirror/view",
+            "codemirror",
+          ],
+          tanstack: ["@tanstack/react-table", "@tanstack/react-virtual"],
+          icons: ["lucide-react"],
+        },
+      },
+    },
   },
   test: {
     globals: true,

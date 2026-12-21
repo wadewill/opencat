@@ -10,9 +10,9 @@ use uuid::Uuid;
 use crate::connection::ConnectionManager;
 use crate::error::{AppError, AppResult};
 use crate::mysql_codec::{
-    attach_column_comments, decode_row, encode_cell, format_sql_literal, is_valid_numeric_literal,
-    map_mysql_error, query_column_from_column, quote_ident, row_text, row_u64,
-    try_format_sql_literal,
+    attach_column_comments, decode_row, encode_cell, format_sql_literal,
+    invalidate_column_comment_cache, is_valid_numeric_literal, map_mysql_error,
+    query_column_from_column, quote_ident, row_text, row_u64, try_format_sql_literal,
 };
 use crate::query::validate_where_predicate;
 use crate::types::{
@@ -467,13 +467,20 @@ pub async fn list_databases_on(
     connection_id: &str,
 ) -> AppResult<Vec<DatabaseInfo>> {
     let mut conn = manager.get_conn(connection_id).await?;
+    // One grouped join instead of two correlated subqueries per schema: the old
+    // form re-scanned INFORMATION_SCHEMA.TABLES once for every database.
     let mut result = conn
         .query_iter(
             "SELECT s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME, \
-             (SELECT COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH), 0) FROM INFORMATION_SCHEMA.TABLES t \
-              WHERE t.TABLE_SCHEMA = s.SCHEMA_NAME) AS SIZE_BYTES, \
-             (SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES t WHERE t.TABLE_SCHEMA = s.SCHEMA_NAME AND t.TABLE_TYPE = 'BASE TABLE') AS TABLE_COUNT \
-             FROM INFORMATION_SCHEMA.SCHEMATA s ORDER BY s.SCHEMA_NAME",
+             agg.SIZE_BYTES, agg.TABLE_COUNT \
+             FROM INFORMATION_SCHEMA.SCHEMATA s \
+             LEFT JOIN ( \
+               SELECT TABLE_SCHEMA, \
+                      COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS SIZE_BYTES, \
+                      SUM(CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 1 ELSE 0 END) AS TABLE_COUNT \
+               FROM INFORMATION_SCHEMA.TABLES GROUP BY TABLE_SCHEMA \
+             ) agg ON agg.TABLE_SCHEMA = s.SCHEMA_NAME \
+             ORDER BY s.SCHEMA_NAME",
         )
         .await
         .map_err(|error| map_mysql_error(error, "query"))?;
@@ -484,12 +491,14 @@ pub async fn list_databases_on(
         .map_err(|error| map_mysql_error(error, "query"))?
     {
         let name = row_text(&row, "SCHEMA_NAME").unwrap_or_default();
+        let table_count = row_u64(&row, "TABLE_COUNT").unwrap_or(0);
         databases.push(DatabaseInfo {
             name,
             charset: row_text(&row, "DEFAULT_CHARACTER_SET_NAME"),
             collation: row_text(&row, "DEFAULT_COLLATION_NAME"),
             size_bytes: row_u64(&row, "SIZE_BYTES"),
-            table_count: row_u64(&row, "TABLE_COUNT"),
+            // `SUM(CASE ...)` yields NULL for schemas without tables.
+            table_count: Some(table_count),
         });
     }
     let _ = result.drop_result().await;
@@ -1673,6 +1682,7 @@ pub async fn create_table_on(
     conn.query_drop(sql)
         .await
         .map_err(|error| map_mysql_error(error, "query"))?;
+    invalidate_column_comment_cache(&schema, &request.table);
     let structure = get_table_structure_with_conn(&mut conn, &schema, &request.table).await?;
     Ok(structure)
 }
@@ -1915,6 +1925,11 @@ pub async fn alter_table_on(
         })
         .unwrap_or_else(|| request.table.clone());
 
+    // DDL can change `COLUMN_COMMENT`; drop both the old and the new table name
+    // from the comment cache so the next result set is not stale.
+    invalidate_column_comment_cache(&schema, &request.table);
+    invalidate_column_comment_cache(&schema, &current_table);
+
     let structure = get_table_structure_with_conn(&mut conn, &schema, &current_table).await?;
     Ok(structure)
 }
@@ -1952,6 +1967,7 @@ pub async fn drop_table_on(manager: &ConnectionManager, request: TableRefRequest
     conn.query_drop(sql)
         .await
         .map_err(|error| map_mysql_error(error, "query"))?;
+    invalidate_column_comment_cache(&request.schema, &request.table);
     Ok(())
 }
 
@@ -2054,18 +2070,48 @@ pub async fn fetch_table_data_on(
         .map(|clause| format!(" WHERE {clause}"))
         .unwrap_or_default();
 
-    let count_sql = format!("SELECT COUNT(*) AS TOTAL FROM {qualified}{where_sql}");
+    // An unfiltered `COUNT(*)` scans the whole table (or a full index) and is
+    // far more expensive than fetching the page itself, so use the optimizer's
+    // estimate from INFORMATION_SCHEMA when no filter is applied. The exact
+    // count is only computed for filtered queries, where no cheap estimate
+    // exists.
     // Run count and page against one consistent read-only snapshot so the
     // returned page cannot disagree with the total during concurrent writes.
     conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
         .await
         .map_err(|error| map_mysql_error(error, "query"))?;
+    let exact_count_sql = format!("SELECT COUNT(*) AS TOTAL FROM {qualified}{where_sql}");
+    let estimate_sql = "SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES \
+                        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
     let snapshot_result = async {
-        let total_rows = conn
-            .query_first::<u64, _>(count_sql)
-            .await
-            .map_err(|error| map_mysql_error(error, "query"))?
-            .unwrap_or(0);
+        let (total_rows, total_rows_exact) = if where_sql.is_empty() {
+            let estimated = conn
+                .exec_first::<Option<u64>, _, _>(
+                    estimate_sql,
+                    (schema.as_str(), request.table.as_str()),
+                )
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))?
+                .flatten()
+                .unwrap_or(0);
+            if estimated > 0 {
+                (estimated, false)
+            } else {
+                let exact = conn
+                    .query_first::<u64, _>(exact_count_sql.as_str())
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?
+                    .unwrap_or(0);
+                (exact, true)
+            }
+        } else {
+            let exact = conn
+                .query_first::<u64, _>(exact_count_sql.as_str())
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))?
+                .unwrap_or(0);
+            (exact, true)
+        };
         let total_pages = if total_rows == 0 {
             1
         } else {
@@ -2107,12 +2153,12 @@ pub async fn fetch_table_data_on(
             .map(query_column_from_column)
             .collect::<Vec<_>>();
         attach_column_comments(&mut conn, &wire_columns, &mut query_columns).await?;
-        Ok::<_, AppError>((page, total_rows, query_columns, rows))
+        Ok::<_, AppError>((page, total_rows, total_rows_exact, query_columns, rows))
     };
-    let (page, total_rows, query_columns, rows) = match snapshot_result.await {
-        Ok((page, total_rows, query_columns, rows)) => {
+    let (page, total_rows, total_rows_exact, query_columns, rows) = match snapshot_result.await {
+        Ok((page, total_rows, total_rows_exact, query_columns, rows)) => {
             let _ = conn.query_drop("COMMIT").await;
-            (page, total_rows, query_columns, rows)
+            (page, total_rows, total_rows_exact, query_columns, rows)
         }
         Err(error) => {
             let _ = conn.query_drop("ROLLBACK").await;
@@ -2125,6 +2171,7 @@ pub async fn fetch_table_data_on(
         rows,
         primary_key_columns,
         total_rows: Some(total_rows),
+        total_rows_exact,
         page,
         page_size,
         execution_time_ms: started.elapsed().as_millis() as u64,

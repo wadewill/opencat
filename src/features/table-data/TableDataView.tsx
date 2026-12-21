@@ -144,6 +144,7 @@ export function TableDataView({ tab }: TableDataViewProps) {
   }, [data?.columns]);
 
   const totalRows = data?.totalRows ?? rows.length;
+  const totalRowsExact = data?.totalRowsExact !== false;
   const totalPages = Math.max(1, Math.ceil(totalRows / tab.pageSize));
   const startRow = data ? tab.page * tab.pageSize + 1 : 0;
   const endRow = data ? Math.min(tab.page * tab.pageSize + tab.pageSize, totalRows) : 0;
@@ -543,8 +544,8 @@ export function TableDataView({ tab }: TableDataViewProps) {
 
       <div className="flex h-9 shrink-0 items-center justify-between gap-3 border-t border-line bg-raised/40 px-3 text-[11px] text-muted">
         <div className="flex items-center gap-2">
-          <span className="tabular-nums">
-            {totalRows === 0 ? "0 行" : `${formatNumber(startRow)}–${formatNumber(endRow)} / ${formatNumber(totalRows)} 行`}
+          <span className="tabular-nums" title={totalRowsExact ? undefined : "行数为 INFORMATION_SCHEMA 估算值，可能与实际略有偏差"}>
+            {totalRows === 0 ? "0 行" : `${formatNumber(startRow)}–${formatNumber(endRow)} / ${totalRowsExact ? "" : "约 "}${formatNumber(totalRows)} 行`}
           </span>
           {data ? <span className="hidden text-muted/70 sm:inline">· {formatDuration(data.executionTimeMs)}</span> : null}
           {status !== "connected" ? <span className="text-warning">· 连接未激活</span> : null}

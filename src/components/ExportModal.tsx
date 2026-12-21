@@ -18,6 +18,13 @@ interface ExportModalProps {
   onClose: () => void;
 }
 
+/**
+ * Upper bound on rows sent through IPC for a "result set" export. Larger
+ * exports should re-run the statement (the SQL source path streams on the
+ * backend) instead of pushing every cell through the WebView bridge.
+ */
+const RESULT_SET_EXPORT_LIMIT = 5_000;
+
 const formats: Array<{ value: ExportFormat; label: string; ext: string; detail: string }> = [
   { value: "csv", label: "CSV (UTF-8 BOM)", ext: "csv", detail: "Excel 兼容，包含 UTF-8 BOM 与公式注入防护" },
   { value: "json", label: "JSON", ext: "json", detail: "结构化数组，完整保留类型与重复列名" },
@@ -76,12 +83,16 @@ export function ExportModal({
 
   const buildSource = (): { sql?: string | null; source?: ExportSource | null } => {
     if (resultSet) {
+      // Only the rows on screen are shipped over IPC. Sending the whole result
+      // set (up to a million rows) serialized every cell through the bridge and
+      // made the backend clone it again.
+      const visibleRows = resultSet.rows.slice(0, RESULT_SET_EXPORT_LIMIT);
       return {
         source: {
           kind: "resultSet",
           columns: resultSet.columns.map((column) => column.name),
-          rows: resultSet.rows,
-          truncated: resultSet.truncated,
+          rows: visibleRows,
+          truncated: resultSet.truncated || visibleRows.length < resultSet.rows.length,
           statement: resultSet.statement ?? sql ?? null,
         },
       };

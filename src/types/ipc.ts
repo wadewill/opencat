@@ -325,6 +325,8 @@ export interface TableDataResponse {
   rows: CellValue[][];
   primaryKeyColumns: string[];
   totalRows?: number | null;
+  /** `false` when `totalRows` is an INFORMATION_SCHEMA estimate, not a COUNT(*). */
+  totalRowsExact?: boolean;
   page: number;
   pageSize: number;
   executionTimeMs: number;

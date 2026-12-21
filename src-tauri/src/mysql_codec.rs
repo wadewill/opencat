@@ -4,8 +4,9 @@
 //! emitted as bounded uppercase hex previews, and JSON/date values retain their
 //! textual representation.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
@@ -18,25 +19,37 @@ use crate::types::{CellValue, QueryColumn};
 /// them as UTF-8, so legacy non-UTF8 payloads never panic or render as mojibake.
 pub fn bytes_preview(bytes: &[u8], max_bytes: usize) -> String {
     let limit = bytes.len().min(max_bytes);
-    let mut preview = String::with_capacity(limit * 3);
+    let mut preview = Vec::with_capacity(limit * 3 + 4);
     for (index, byte) in bytes.iter().take(limit).enumerate() {
         if index > 0 {
-            preview.push(' ');
+            preview.push(b' ');
         }
-        let _ = write!(preview, "{byte:02X}");
+        preview.push(HEX_UPPER[(byte >> 4) as usize]);
+        preview.push(HEX_UPPER[(byte & 0x0f) as usize]);
     }
     if bytes.len() > limit {
-        preview.push_str(" …");
+        preview.extend_from_slice(" …".as_bytes());
     }
-    preview
+    String::from_utf8(preview).unwrap_or_default()
+}
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+fn hex_encode_with(bytes: &[u8], table: &[u8; 16]) -> String {
+    // Table-driven instead of per-byte `write!`: BLOB-heavy result sets used to
+    // pay a formatting call for every single byte.
+    let mut output = Vec::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(table[(byte >> 4) as usize]);
+        output.push(table[(byte & 0x0f) as usize]);
+    }
+    // Only ASCII bytes were pushed, so this cannot fail.
+    String::from_utf8(output).unwrap_or_default()
 }
 
 fn hex_encode_lower(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
+    hex_encode_with(bytes, HEX_LOWER)
 }
 
 /// Builds the locked binary cell representation for arbitrary bytes.
@@ -516,9 +529,64 @@ pub fn query_column_from_column(column: &Column) -> QueryColumn {
     }
 }
 
+/// Column comments change only through DDL, so they are cached briefly. Without
+/// the cache every result set paid one extra round trip per referenced table
+/// (a five-table join meant five extra queries, repeated for every statement of
+/// a script).
+const COMMENT_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type CommentKey = (String, String);
+
+struct CachedComments {
+    fetched_at: Instant,
+    comments: HashMap<String, String>,
+}
+
+fn comment_cache() -> &'static StdMutex<HashMap<CommentKey, CachedComments>> {
+    static CACHE: OnceLock<StdMutex<HashMap<CommentKey, CachedComments>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn cached_comments(key: &CommentKey) -> Option<HashMap<String, String>> {
+    let cache = comment_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get(key).and_then(|entry| {
+        (entry.fetched_at.elapsed() < COMMENT_CACHE_TTL).then(|| entry.comments.clone())
+    })
+}
+
+fn store_comments(key: CommentKey, comments: HashMap<String, String>) {
+    let mut cache = comment_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() > 512 {
+        cache.retain(|_, entry| entry.fetched_at.elapsed() < COMMENT_CACHE_TTL);
+    }
+    cache.insert(
+        key,
+        CachedComments {
+            fetched_at: Instant::now(),
+            comments,
+        },
+    );
+}
+
+/// Drops cached comments for one table. Must be called after DDL that can
+/// change `COLUMN_COMMENT` so the next result set reflects the new value.
+pub fn invalidate_column_comment_cache(schema: &str, table: &str) {
+    comment_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(schema.to_string(), table.to_string()));
+}
+
 /// Enriches result columns with optional column comments from
 /// `INFORMATION_SCHEMA.COLUMNS`. Expressions/aliases without a backing table
 /// are left untouched, and empty comments are normalized to `None`.
+///
+/// All uncached tables are resolved with a single round trip instead of one
+/// query per table.
 pub async fn attach_column_comments(
     conn: &mut mysql_async::Conn,
     wire_columns: &[Column],
@@ -553,14 +621,39 @@ pub async fn attach_column_comments(
                 .map(|(schema, table, _)| (schema.clone(), table.clone()))
         })
         .collect::<std::collections::BTreeSet<_>>();
+
     let mut comments: BTreeMap<(String, String, String), String> = BTreeMap::new();
-    for (schema, table) in table_names {
+    let mut missing: Vec<CommentKey> = Vec::new();
+    for key in table_names {
+        match cached_comments(&key) {
+            Some(entry) => {
+                for (name, comment) in entry {
+                    comments.insert((key.0.clone(), key.1.clone(), name), comment);
+                }
+            }
+            None => missing.push(key),
+        }
+    }
+
+    if !missing.is_empty() {
+        // One statement for every uncached table: `WHERE (a AND b) OR (c AND d)`.
+        let predicate = missing
+            .iter()
+            .map(|_| "(TABLE_SCHEMA = ? AND TABLE_NAME = ?)")
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_COMMENT \
+             FROM INFORMATION_SCHEMA.COLUMNS WHERE {predicate}"
+        );
+        let params = missing
+            .iter()
+            .flat_map(|(schema, table)| [Value::from(schema.as_str()), Value::from(table.as_str())])
+            .collect::<Vec<Value>>();
+
+        let mut fetched: HashMap<CommentKey, HashMap<String, String>> = HashMap::new();
         let mut result = conn
-            .exec_iter(
-                "SELECT COLUMN_NAME, COLUMN_COMMENT FROM INFORMATION_SCHEMA.COLUMNS \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-                (schema.as_str(), table.as_str()),
-            )
+            .exec_iter(sql, params)
             .await
             .map_err(|error| map_mysql_error(error, "query"))?;
         while let Some(row) = result
@@ -568,15 +661,34 @@ pub async fn attach_column_comments(
             .await
             .map_err(|error| map_mysql_error(error, "query"))?
         {
-            if let Some(comment) =
-                row_text(&row, "COLUMN_COMMENT").filter(|value| !value.is_empty())
-            {
-                if let Some(name) = row_text(&row, "COLUMN_NAME") {
-                    comments.insert((schema.clone(), table.clone(), name), comment);
-                }
-            }
+            let Some(comment) = row_text(&row, "COLUMN_COMMENT").filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let (Some(schema), Some(table), Some(name)) = (
+                row_text(&row, "TABLE_SCHEMA"),
+                row_text(&row, "TABLE_NAME"),
+                row_text(&row, "COLUMN_NAME"),
+            ) else {
+                continue;
+            };
+            comments.insert(
+                (schema.clone(), table.clone(), name.clone()),
+                comment.clone(),
+            );
+            fetched
+                .entry((schema, table))
+                .or_default()
+                .insert(name, comment);
         }
         let _ = result.drop_result().await;
+
+        // Cache every requested table, including ones that have no comments, so
+        // a comment-less table does not trigger a query on every result set.
+        for key in missing {
+            let entry = fetched.remove(&key).unwrap_or_default();
+            store_comments(key, entry);
+        }
     }
 
     for (index, target) in targets.into_iter().enumerate() {
@@ -663,12 +775,18 @@ pub fn decode_row(row: &Row) -> Vec<CellValue> {
 }
 
 /// Reads a cell from an `INFORMATION_SCHEMA` row by column name.
+///
+/// Only the requested cell is decoded. The previous implementation decoded the
+/// entire row into `Vec<CellValue>` and then dropped all but one element, which
+/// made metadata reads quadratic in the number of columns.
 pub fn row_text(row: &Row, column_name: &str) -> Option<String> {
     let index = row
         .columns_ref()
         .iter()
         .position(|column| column.name_str() == column_name)?;
-    match decode_row(row).into_iter().nth(index)? {
+    let column = row.columns_ref().get(index)?;
+    let value = row.as_ref(index).unwrap_or(&Value::NULL);
+    match decode_cell(value, column) {
         CellValue::Text { value } | CellValue::Json { value } => Some(value),
         CellValue::Number { value } => Some(value),
         CellValue::Bool { value } => Some(if value { "1" } else { "0" }.to_string()),

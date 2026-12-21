@@ -124,8 +124,9 @@ export function isReadOnlySql(sql: string): boolean {
   if (!sql.trim()) return false;
   const statements = splitSqlStatements(sql);
   if (statements.length !== 1) return false;
-  const raw = statements[0]?.text ?? "";
-  if (raw.endsWith(";")) return false;
+  // A single trailing semicolon is punctuation, not a stacked statement — it
+  // must stay usable on read-only connections (mirrors the Rust classifier).
+  const raw = (statements[0]?.text ?? "").replace(/;+\s*$/, "");
   const stripped = stripSqlLiteralsAndComments(raw).trim();
   if (!stripped) return false;
   const upper = stripped.toUpperCase();
