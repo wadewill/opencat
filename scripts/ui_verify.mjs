@@ -78,8 +78,7 @@ try {
   await page.waitForSelector('[data-testid="header-id"]', { timeout: 20000 });
   await sleep(400);
 
-  // Switch to 1000 rows/page and wait for the 10,000-row rendered state.
-  await page.selectOption('select[aria-label="每页行数"]', "1000");
+  // The table browser now defaults to 1,000 rows per page.
   await page.waitForFunction(
     () => document.querySelector('[data-testid="table-data-grid"]')?.getAttribute("aria-rowcount") === "1001",
     null,
@@ -101,6 +100,14 @@ try {
     if (grid) grid.scrollTop = 0;
   });
   await sleep(200);
+
+  // Verify the pagination controls and optional Chinese column comments.
+  const pagination = await page.evaluate(() => ({
+    pageSize: document.querySelector('select[aria-label="每页行数"]')?.value ?? null,
+    pageInput: document.querySelector('input[aria-label="当前页码"]')?.value ?? null,
+    nameComment: document.querySelector('[data-testid="column-comment-name"]')?.textContent?.trim() ?? null,
+  }));
+  report.scenarios.pagination = pagination;
 
   // Measure sticky header vs first visible body cell alignment across scroll positions.
   const alignmentSamples = await page.evaluate(async () => {

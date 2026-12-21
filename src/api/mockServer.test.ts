@@ -122,4 +122,53 @@ describe("mock server contract parity", () => {
     const assertion = expect(promise).rejects.toMatchObject({ code: "QUERY_CANCELLED" });
     await assertion;
   });
+
+  it("enforces a 1,000-row default for bare SELECT * while honoring explicit LIMIT", async () => {
+    const capped = await server("execute_multi_query", {
+      connectionId: "conn-local",
+      queryId: "cap-default",
+      schema: "opencat_demo",
+      sql: "SELECT * FROM benchmark_10000",
+    }) as { results: Array<{ rowCount: number; truncated: boolean }> };
+    expect(capped.results[0]).toMatchObject({ rowCount: 1000, truncated: true });
+
+    const explicit = await server("execute_multi_query", {
+      connectionId: "conn-local",
+      queryId: "cap-explicit-limit",
+      schema: "opencat_demo",
+      sql: "SELECT * FROM benchmark_10000 LIMIT 1500",
+    }) as { results: Array<{ rowCount: number; truncated: boolean }> };
+    expect(explicit.results[0]).toMatchObject({ rowCount: 1500, truncated: true });
+
+    const explicitMax = await server("execute_multi_query", {
+      connectionId: "conn-local",
+      queryId: "cap-explicit-max",
+      schema: "opencat_demo",
+      sql: "SELECT * FROM benchmark_10000",
+      maxRows: 1200,
+    }) as { results: Array<{ rowCount: number; truncated: boolean }> };
+    expect(explicitMax.results[0]).toMatchObject({ rowCount: 1200, truncated: true });
+  });
+
+  it("defaults table pages to 1,000 rows and returns column comments", async () => {
+    const page = await server("fetch_table_data", {
+      connectionId: "conn-local",
+      schema: "opencat_demo",
+      table: "benchmark_10000",
+      page: 0,
+      pageSize: 0,
+    }) as { rows: unknown[][]; totalRows: number; pageSize: number };
+    expect(page.pageSize).toBe(1000);
+    expect(page.rows).toHaveLength(1000);
+    expect(page.totalRows).toBe(10_000);
+
+    const users = await server("fetch_table_data", {
+      connectionId: "conn-local",
+      schema: "opencat_demo",
+      table: "users",
+      page: 0,
+      pageSize: 100,
+    }) as { columns: Array<{ name: string; comment?: string | null }> };
+    expect(users.columns.find((column) => column.name === "name")?.comment).toBe("姓名，支持中文与 Emoji");
+  });
 });

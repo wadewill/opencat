@@ -14,12 +14,15 @@ use uuid::Uuid;
 
 use crate::connection::{ActiveQueryRegistry, ConnectionManager};
 use crate::error::{AppError, AppResult};
-use crate::mysql_codec::{decode_row, map_mysql_error};
+use crate::mysql_codec::{attach_column_comments, decode_row, map_mysql_error};
 use crate::types::{
     MultiQueryRequest, MultiQueryResponse, QueryColumn, QueryHistoryItem, QueryResultSet,
 };
 
-const DEFAULT_MAX_ROWS: u32 = 10_000;
+/// Safe default for ad-hoc queries. A caller can opt into a larger explicit
+/// budget, but an unbounded `SELECT *` must never pull an entire huge table
+/// into memory by accident.
+const DEFAULT_MAX_ROWS: u32 = 1_000;
 const MAX_MAX_ROWS: u32 = 1_000_000;
 const MYSQL_ERR_INTERRUPTED: u32 = 1317;
 
@@ -180,6 +183,55 @@ fn strip_leading_comments(statement: &str) -> &str {
             continue;
         }
         return remaining;
+    }
+}
+
+fn has_top_level_keyword(sql: &str, keyword: &str) -> bool {
+    let cleaned = strip_sql_literals_and_comments(sql);
+    let keyword = keyword.to_ascii_uppercase();
+    let mut depth = 0usize;
+    let mut token = String::new();
+    let flush = |token: &mut String, depth: usize| -> bool {
+        let matches = depth == 0 && token.eq_ignore_ascii_case(&keyword);
+        token.clear();
+        matches
+    };
+    for character in cleaned.chars() {
+        match character {
+            '(' => {
+                if flush(&mut token, depth) {
+                    return true;
+                }
+                depth = depth.saturating_add(1);
+            }
+            ')' => {
+                if flush(&mut token, depth) {
+                    return true;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => token.push(c),
+            _ => {
+                if flush(&mut token, depth) {
+                    return true;
+                }
+            }
+        }
+    }
+    flush(&mut token, depth)
+}
+
+fn effective_max_rows(requested_max_rows: Option<u32>, statement: &str) -> u64 {
+    if let Some(value) = requested_max_rows {
+        return u64::from(value).min(u64::from(MAX_MAX_ROWS));
+    }
+    // A bare SELECT * gets a small safety budget. An explicit top-level LIMIT
+    // is pagination chosen by the user, so allow it up to the hard
+    // process-memory ceiling instead of truncating it to the default.
+    if has_top_level_keyword(statement, "LIMIT") {
+        u64::from(MAX_MAX_ROWS)
+    } else {
+        u64::from(DEFAULT_MAX_ROWS)
     }
 }
 
@@ -537,15 +589,14 @@ async fn execute_single_statement(
         .await
         .map_err(|error| map_query_error(error, registry, query_id))?;
 
-    let columns = result
+    let wire_columns = result
         .columns()
-        .map(|slice| {
-            slice
-                .iter()
-                .map(query_column_from_column)
-                .collect::<Vec<_>>()
-        })
+        .map(|slice| slice.to_vec())
         .unwrap_or_default();
+    let mut columns = wire_columns
+        .iter()
+        .map(query_column_from_column)
+        .collect::<Vec<_>>();
     let mut rows: Vec<Vec<crate::types::CellValue>> = Vec::new();
     let mut truncated = false;
 
@@ -582,6 +633,9 @@ async fn execute_single_statement(
     // already closed the pending stream; the primary cancellation result must
     // not be masked by that cleanup error.
     let _ = result.drop_result().await;
+    if !columns.is_empty() {
+        attach_column_comments(conn, &wire_columns, &mut columns).await?;
+    }
     let execution_time_ms = started.elapsed().as_millis() as u64;
     let row_count = rows.len() as u64;
     Ok(StatementOutcome {
@@ -647,12 +701,6 @@ pub async fn execute_multi_query_on(
         mysql_conn_id,
     );
 
-    let max_rows = request
-        .max_rows
-        .map(u64::from)
-        .unwrap_or(u64::from(DEFAULT_MAX_ROWS))
-        .min(u64::from(MAX_MAX_ROWS));
-
     if let Some(database) = request
         .schema
         .as_deref()
@@ -692,6 +740,7 @@ pub async fn execute_multi_query_on(
             primary_error = Some(AppError::query_cancelled("Query was cancelled by the user"));
             break;
         }
+        let max_rows = effective_max_rows(request.max_rows, statement);
         let execution =
             execute_single_statement(&mut conn, &registry, &request.query_id, statement, max_rows);
         let outcome = match timeout_ms {
@@ -971,5 +1020,23 @@ mod tests {
                 "expected predicate to be rejected: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn applies_safe_default_rows_unless_the_statement_has_explicit_pagination() {
+        assert_eq!(effective_max_rows(None, "SELECT * FROM users"), 1_000);
+        assert_eq!(
+            effective_max_rows(None, "SELECT * FROM users LIMIT 2000 OFFSET 0"),
+            MAX_MAX_ROWS as u64
+        );
+        assert_eq!(
+            effective_max_rows(None, "SELECT * FROM (SELECT * FROM users LIMIT 10) t"),
+            1_000,
+            "a nested LIMIT must not disable the outer query guard"
+        );
+        assert_eq!(
+            effective_max_rows(Some(250), "SELECT * FROM users LIMIT 5000"),
+            250
+        );
     }
 }

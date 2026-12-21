@@ -660,7 +660,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
                     )}
                   </button>
                   <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: connection.color ?? "#64748b" }} />
-                  <Server size={13} className="shrink-0 text-muted" />
+                  <Server size={13} data-testid={`connection-icon-${connection.id}`} className="shrink-0 text-blue-500" />
                   <span className="min-w-0 flex-1 truncate font-medium">{connection.name}</span>
                   <span
                     data-testid={`connection-status-${connection.id}`}
@@ -945,7 +945,7 @@ function DatabaseNode({
         <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted">
           {loading ? <Loader2 size={12} className="animate-spin" /> : expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         </span>
-        <Database size={13} className={cn("shrink-0", expanded ? "text-accent" : "text-muted")} />
+        <Database size={13} data-testid={`database-icon-${database.name}`} className="shrink-0 text-green-600" />
         <span className="min-w-0 flex-1 truncate">{database.name}</span>
         {database.tableCount !== undefined && database.tableCount !== null ? (
           <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[9px] text-muted">{database.tableCount}</span>
@@ -979,7 +979,7 @@ function DatabaseNode({
                   className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
                 >
                   <span className="w-4 shrink-0" />
-                  <Table2 size={13} className="shrink-0 text-muted" />
+                  <Table2 size={13} data-testid={`table-icon-${table.name}`} className="shrink-0 text-slate-500" />
                   <span className="min-w-0 flex-1 truncate">{table.name}</span>
                   {table.rowCount !== undefined && table.rowCount !== null ? (
                     <span className="shrink-0 font-mono text-[9px] text-muted/80">{formatNumber(table.rowCount)}</span>

@@ -4,9 +4,11 @@
 //! emitted as bounded uppercase hex previews, and JSON/date values retain their
 //! textual representation.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use mysql_async::consts::{ColumnFlags, ColumnType};
+use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Row, Value};
 
 use crate::error::{AppError, AppResult};
@@ -503,6 +505,7 @@ pub fn query_column_from_column(column: &Column) -> QueryColumn {
         is_primary_key: flags.contains(ColumnFlags::PRI_KEY_FLAG),
         is_unsigned: flags.contains(ColumnFlags::UNSIGNED_FLAG),
         is_binary: is_binary_column(column),
+        comment: None,
         table: if table.is_empty() { None } else { Some(table) },
         schema: if schema.is_empty() {
             None
@@ -511,6 +514,83 @@ pub fn query_column_from_column(column: &Column) -> QueryColumn {
         },
         name,
     }
+}
+
+/// Enriches result columns with optional column comments from
+/// `INFORMATION_SCHEMA.COLUMNS`. Expressions/aliases without a backing table
+/// are left untouched, and empty comments are normalized to `None`.
+pub async fn attach_column_comments(
+    conn: &mut mysql_async::Conn,
+    wire_columns: &[Column],
+    query_columns: &mut [QueryColumn],
+) -> AppResult<()> {
+    if wire_columns.is_empty() || query_columns.is_empty() {
+        return Ok(());
+    }
+
+    let mut targets = Vec::with_capacity(wire_columns.len());
+    for column in wire_columns {
+        let schema = column.schema_str().into_owned();
+        let table = column.table_str().into_owned();
+        if schema.trim().is_empty() || table.trim().is_empty() {
+            targets.push(None);
+            continue;
+        }
+        let original = column.org_name_str().into_owned();
+        let name = if original.trim().is_empty() {
+            column.name_str().into_owned()
+        } else {
+            original
+        };
+        targets.push(Some((schema, table, name)));
+    }
+
+    let table_names = targets
+        .iter()
+        .filter_map(|target| {
+            target
+                .as_ref()
+                .map(|(schema, table, _)| (schema.clone(), table.clone()))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut comments: BTreeMap<(String, String, String), String> = BTreeMap::new();
+    for (schema, table) in table_names {
+        let mut result = conn
+            .exec_iter(
+                "SELECT COLUMN_NAME, COLUMN_COMMENT FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                (schema.as_str(), table.as_str()),
+            )
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?;
+        while let Some(row) = result
+            .next()
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?
+        {
+            if let Some(comment) =
+                row_text(&row, "COLUMN_COMMENT").filter(|value| !value.is_empty())
+            {
+                if let Some(name) = row_text(&row, "COLUMN_NAME") {
+                    comments.insert((schema.clone(), table.clone(), name), comment);
+                }
+            }
+        }
+        let _ = result.drop_result().await;
+    }
+
+    for (index, target) in targets.into_iter().enumerate() {
+        let Some((schema, table, name)) = target else {
+            continue;
+        };
+        let Some(column) = query_columns.get_mut(index) else {
+            continue;
+        };
+        if let Some(comment) = comments.get(&(schema, table, name)) {
+            column.comment = Some(comment.clone());
+        }
+    }
+    Ok(())
 }
 
 pub fn column_type_name(column: &Column) -> &'static str {

@@ -41,6 +41,9 @@ describe("ObjectExplorer", () => {
     await waitFor(() => expect(screen.getByTestId("table-row-users")).toBeInTheDocument());
     expect(screen.getByTestId("table-row-benchmark_10000")).toBeInTheDocument();
     expect(screen.getByTestId("view-row-active_users")).toBeInTheDocument();
+    expect(screen.getByTestId("connection-icon-conn-local")).toHaveClass("text-blue-500");
+    expect(screen.getByTestId("database-icon-opencat_demo")).toHaveClass("text-green-600");
+    expect(screen.getByTestId("table-icon-users")).toHaveClass("text-slate-500");
 
     fireEvent.click(screen.getByTestId("table-row-users"));
     expect(useTabStore.getState().tabs[0]).toMatchObject({
@@ -63,7 +66,7 @@ describe("ObjectExplorer", () => {
     expect(screen.getByTestId("table-row-benchmark_10000")).toBeInTheDocument();
     expect(screen.queryByTestId("table-row-users")).not.toBeInTheDocument();
 
-    fireEvent.change(input, { target: { value: "生产只读" } });
+    fireEvent.change(input, { target: { value: "只读示例 B" } });
     expect(screen.getByTestId("connection-row-conn-prod")).toBeInTheDocument();
     expect(screen.queryByTestId("connection-row-conn-local")).not.toBeInTheDocument();
   });

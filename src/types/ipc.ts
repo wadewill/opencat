@@ -265,6 +265,8 @@ export interface QueryColumn {
   isPrimaryKey: boolean;
   isUnsigned: boolean;
   isBinary: boolean;
+  /** Optional MySQL column comment shown as a hint beside the column name. */
+  comment?: string | null;
   table?: string | null;
   schema?: string | null;
 }
@@ -313,7 +315,7 @@ export interface TableDataRequest {
   schema?: string | null;
   table: string;
   page: number;
-  pageSize: number;
+  pageSize?: number | null;
   sorts: SortSpec[];
   whereClause?: string | null;
 }

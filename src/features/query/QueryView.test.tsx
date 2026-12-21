@@ -197,4 +197,40 @@ describe("QueryView execution ordering and read-only policy", () => {
     selectSpy.mockRestore();
     execSpy.mockRestore();
   });
+
+  it("shows the 1,000-row safety truncation hint and paginates returned rows", async () => {
+    const tab = await setupQuery("SELECT * FROM big_table");
+    const columns = [{ name: "id", columnType: "int", dataType: "int", nullable: false, isPrimaryKey: false, isUnsigned: false, isBinary: false, comment: "主键" }];
+    const rows = Array.from({ length: 1_500 }, (_, index) => [{ kind: "number" as const, value: String(index + 1) }]);
+    const execSpy = vi.spyOn(ipc, "executeMultiQuery").mockImplementation(async (request) => ({
+      queryId: request.queryId,
+      results: [{
+        columns,
+        rows,
+        rowCount: rows.length,
+        affectedRows: 0,
+        lastInsertId: null,
+        executionTimeMs: 1,
+        warnings: [],
+        statement: request.sql,
+        truncated: true,
+      }],
+      totalExecutionTimeMs: 1,
+    }));
+
+    const { rerender } = render(<QueryView tab={tab} />);
+    fireEvent.click(screen.getByRole("button", { name: /运行全部/ }));
+    await waitFor(() => expect(useTabStore.getState().tabs.find((item) => item.id === tab.id)).toMatchObject({ running: false }));
+    const updated = useTabStore.getState().tabs.find((item) => item.id === tab.id) as QueryTab;
+    rerender(<QueryView tab={updated} />);
+
+    expect(await screen.findByTestId("query-truncated-banner")).toHaveTextContent("1,500 行");
+    expect(screen.getByTestId("column-comment-id")).toHaveTextContent("主键");
+    expect(screen.getByText("1 / 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "查询结果下一页" }));
+    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    expect(screen.getByText(/1,001–1,500 行/)).toBeInTheDocument();
+    expect(screen.getByTestId("query-result-grid")).toHaveAttribute("aria-rowcount", "501");
+    execSpy.mockRestore();
+  });
 });

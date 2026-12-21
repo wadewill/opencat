@@ -42,3 +42,5 @@ src-tauri/binaries/
 # T7 local binary release artifacts stay out of git (text metrics and screenshots are committed)
 artifacts/t7/*.dmg
 artifacts/t7/*.app
+docs/
+artifacts/

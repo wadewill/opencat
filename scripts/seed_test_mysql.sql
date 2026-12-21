@@ -8,12 +8,12 @@ CREATE DATABASE opencat_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE opencat_test;
 
 CREATE TABLE users_cjk (
-  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  name VARCHAR(120) NOT NULL,
-  nickname VARCHAR(120) NULL,
-  bio TEXT NULL,
-  status VARCHAR(32) NOT NULL DEFAULT 'active',
-  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '用户主键 ID',
+  name VARCHAR(120) NOT NULL COMMENT '用户姓名',
+  nickname VARCHAR(120) NULL COMMENT '用户昵称',
+  bio TEXT NULL COMMENT '个人简介',
+  status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '账户状态',
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '创建时间',
   PRIMARY KEY (id),
   KEY idx_users_status (status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='CJK, emoji and edge-case text users';
@@ -131,12 +131,12 @@ INSERT INTO no_pk_log (id, event, recorded_at) VALUES
 CREATE TABLE benchmark_wide_10k (
   id BIGINT NOT NULL,
   code VARCHAR(32) NOT NULL,
-  title_zh VARCHAR(120) NOT NULL,
+  title_zh VARCHAR(120) NOT NULL COMMENT '中文标题',
   title_ja VARCHAR(120) NOT NULL,
   title_ko VARCHAR(120) NOT NULL,
-  status VARCHAR(16) NOT NULL,
-  category VARCHAR(32) NOT NULL,
-  amount DECIMAL(18, 2) NOT NULL,
+  status VARCHAR(16) NOT NULL COMMENT '状态',
+  category VARCHAR(32) NOT NULL COMMENT '分类',
+  amount DECIMAL(18, 2) NOT NULL COMMENT '金额',
   score DOUBLE NOT NULL,
   active TINYINT(1) NOT NULL,
   created_at DATETIME NOT NULL,

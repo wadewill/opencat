@@ -28,7 +28,16 @@ import type {
   TableStructure,
   ViewInfo,
 } from "../types/ipc";
-import { cellKey, defaultCollationForCharset, quoteIdent, sqlLiteral, validateHexInput } from "../lib/utils";
+import {
+  DEFAULT_QUERY_ROW_LIMIT,
+  DEFAULT_TABLE_PAGE_SIZE,
+  MAX_TABLE_PAGE_SIZE,
+  cellKey,
+  defaultCollationForCharset,
+  quoteIdent,
+  sqlLiteral,
+  validateHexInput,
+} from "../lib/utils";
 import { isReadOnlySql, splitSqlStatements } from "../lib/sql";
 
 type MockRow = Record<string, CellValue>;
@@ -98,6 +107,7 @@ function queryColumn(column: ColumnSchema, table?: string, schema?: string): Que
     isPrimaryKey: column.isPrimaryKey,
     isUnsigned: column.isUnsigned,
     isBinary: column.isBinary,
+    comment: column.comment ?? null,
     table: table ?? null,
     schema: schema ?? null,
   };
@@ -221,7 +231,7 @@ function genUsersRows(): MockRow[] {
     {
       id: num("1024"),
       name: text("Alex Rivera"),
-      email: text("alex@example.com"),
+      email: text("user3@example.invalid"),
       status: text("pending"),
       balance: num("2599.99"),
       is_vip: bool(false),
@@ -233,7 +243,7 @@ function genUsersRows(): MockRow[] {
     {
       id: num("1025"),
       name: text("佐藤 花子 🌸"),
-      email: text("hanako@example.jp"),
+      email: text("user4@example.invalid"),
       status: text("active"),
       balance: num("18446744073709551615.999999"),
       is_vip: bool(true),
@@ -553,16 +563,20 @@ function seedDatabases(): Map<string, MockDatabase> {
   ]);
 }
 
+// Browser-only sample profiles. These hosts are intentionally reserved example
+// domains and must never be replaced with real infrastructure.
+const EXAMPLE_HOST = "db.example.invalid";
+
 const DEFAULT_CONNECTIONS: ConnectionSummary[] = [
   { id: "conn-local", name: "本地开发 MySQL", host: "127.0.0.1", port: 3306, username: "root", database: "opencat_demo", sslMode: "preferred", readOnly: false, color: "#0e7490" },
-  { id: "conn-staging", name: "只读示例 A", host: "db.example.invalid", port: 3306, username: "readonly_demo", database: "analytics", sslMode: "required", readOnly: true, color: "#d97706" },
-  { id: "conn-prod", name: "只读示例 B", host: "replica.db.example.invalid", port: 3306, username: "readonly", database: null, sslMode: "verifyIdentity", readOnly: true, color: "#7c3aed" },
+  { id: "conn-staging", name: "只读示例 A", host: EXAMPLE_HOST, port: 3306, username: "readonly_demo", database: "analytics", sslMode: "required", readOnly: true, color: "#d97706" },
+  { id: "conn-prod", name: "只读示例 B", host: `replica.${EXAMPLE_HOST}`, port: 3306, username: "readonly_demo", database: null, sslMode: "verifyIdentity", readOnly: true, color: "#7c3aed" },
 ];
 
 const DEFAULT_CONFIGS: Record<string, ConnectionConfig> = {
   "conn-local": { id: "conn-local", name: "本地开发 MySQL", host: "127.0.0.1", port: 3306, username: "root", password: "", database: "opencat_demo", sslMode: "preferred", connectTimeoutSecs: 10, readOnly: false, color: "#0e7490" },
-  "conn-staging": { id: "conn-staging", name: "只读示例 A", host: "db.example.invalid", port: 3306, username: "readonly_demo", password: "", database: "analytics", sslMode: "required", connectTimeoutSecs: 10, readOnly: true, color: "#d97706" },
-  "conn-prod": { id: "conn-prod", name: "只读示例 B", host: "replica.db.example.invalid", port: 3306, username: "readonly", password: "", database: null, sslMode: "verifyIdentity", connectTimeoutSecs: 15, readOnly: true, color: "#7c3aed" },
+  "conn-staging": { id: "conn-staging", name: "只读示例 A", host: EXAMPLE_HOST, port: 3306, username: "readonly_demo", password: "", database: "analytics", sslMode: "required", connectTimeoutSecs: 10, readOnly: true, color: "#d97706" },
+  "conn-prod": { id: "conn-prod", name: "只读示例 B", host: `replica.${EXAMPLE_HOST}`, port: 3306, username: "readonly_demo", password: "", database: null, sslMode: "verifyIdentity", connectTimeoutSecs: 15, readOnly: true, color: "#7c3aed" },
 };
 
 export interface MockServerState {
@@ -770,7 +784,11 @@ function fetchTableData(request: TableDataRequest): TableDataResponse {
     });
   }
   const totalRows = rows.length;
-  const safePageSize = Math.max(1, Math.min(1000, request.pageSize || 100));
+  const maxPageSize = MAX_TABLE_PAGE_SIZE;
+  const requestedPageSize = typeof request.pageSize === "number" && Number.isFinite(request.pageSize) && request.pageSize > 0
+    ? request.pageSize
+    : DEFAULT_TABLE_PAGE_SIZE;
+  const safePageSize = Math.max(1, Math.min(maxPageSize, Math.trunc(requestedPageSize)));
   const safePage = Math.max(0, Math.min(request.page || 0, Math.max(0, Math.ceil(totalRows / safePageSize) - 1)));
   const start = safePage * safePageSize;
   const pageRows = rows.slice(start, start + safePageSize).map((row) => table.columns.map((column) => cloneCell(row[column.name] ?? nul)));
@@ -1011,7 +1029,7 @@ function parseLiteralSelectItem(item: string): { name: string; columnType: strin
   return null;
 }
 
-function executeSingleStatement(_connectionId: string, schema: string | null, statement: string): QueryResultSet {
+function executeSingleStatement(_connectionId: string, schema: string | null, statement: string, maxRows?: number): QueryResultSet {
   const trimmed = statement.trim().replace(/;\s*$/, "");
   const lower = trimmed.toLowerCase();
   const started = performance.now();
@@ -1160,7 +1178,8 @@ function executeSingleStatement(_connectionId: string, schema: string | null, st
         return buildResultSet(columns, resultRows, { statement: trimmed });
       }
       const limit = parseLimit(trimmed);
-      const sliced = limit !== undefined ? rows.slice(0, limit) : rows.slice(0, 1000);
+      const effectiveLimit = limit !== undefined ? Math.min(limit, maxRows ?? limit) : (maxRows ?? 1_000_000);
+      const sliced = rows.slice(0, effectiveLimit);
       const selected = trimmed.match(/^select\s+(.+?)\s+from\s/i)?.[1]?.trim();
       let columns = table.columns;
       if (selected && selected !== "*" && !selected.includes("(")) {
@@ -1171,7 +1190,7 @@ function executeSingleStatement(_connectionId: string, schema: string | null, st
       const resultRows = sliced.map((row) => columns.map((column) => cloneCell(row[column.name] ?? nul)));
       return buildResultSet(tableColumns({ ...table, columns }), resultRows, {
         statement: trimmed,
-        truncated: limit !== undefined && rows.length > limit,
+        truncated: rows.length > effectiveLimit,
         executionTimeMs: Math.max(1, Math.round(performance.now() - started)),
       });
     }
@@ -1207,16 +1226,14 @@ function handleMultiQuery(request: MultiQueryRequest): MultiQueryResponse {
   }
   const statements = splitSqlStatements(request.sql);
   if (statements.length === 0) error("INVALID_INPUT", "SQL 语句不能为空");
-  const results = statements.map((statement) => executeSingleStatement(request.connectionId, request.schema ?? null, statement.text));
-  if (request.maxRows && request.maxRows > 0) {
-    for (const result of results) {
-      if (result.rows.length > request.maxRows) {
-        result.rows = result.rows.slice(0, request.maxRows);
-        result.rowCount = result.rows.length;
-        result.truncated = true;
-      }
-    }
-  }
+  const explicitMax = request.maxRows !== null && request.maxRows !== undefined && request.maxRows > 0
+    ? Math.min(1_000_000, Math.trunc(request.maxRows))
+    : null;
+  const results = statements.map((statement) => {
+    const hasExplicitLimit = findTopLevelKeyword(statement.text, "limit") >= 0;
+    const maxRows = explicitMax ?? (hasExplicitLimit ? 1_000_000 : DEFAULT_QUERY_ROW_LIMIT);
+    return executeSingleStatement(request.connectionId, request.schema ?? null, statement.text, maxRows);
+  });
   const totalExecutionTimeMs = Math.max(1, Math.round(performance.now() - started));
   state.history.unshift({
     id: nextId("hist"),
@@ -1663,6 +1680,14 @@ export function createMockServer(): (command: string, request: unknown) => Promi
         if (state.cancelledQueries.has(req.queryId)) {
           state.cancelledQueries.delete(req.queryId);
           error("QUERY_CANCELLED", "Query was cancelled by user");
+        }
+        const fromMatch = req.sql.match(/\bfrom\s+(?:`?(\w+)`?\.)?`?(\w+)`?/i);
+        if (fromMatch) {
+          const schemaName = fromMatch[1] ?? req.schema ?? "opencat_demo";
+          const tableName = fromMatch[2] ?? "";
+          const database = state.databases.get(schemaName);
+          const table = database?.tables.get(tableName);
+          if (table) ensureBenchmarkRows(table);
         }
         const sleepMatch = req.sql.match(/\bsleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)/i);
         if (sleepMatch?.[1]) {

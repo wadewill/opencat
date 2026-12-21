@@ -10,8 +10,9 @@ use uuid::Uuid;
 use crate::connection::ConnectionManager;
 use crate::error::{AppError, AppResult};
 use crate::mysql_codec::{
-    decode_row, encode_cell, format_sql_literal, is_valid_numeric_literal, map_mysql_error,
-    query_column_from_column, quote_ident, row_text, row_u64, try_format_sql_literal,
+    attach_column_comments, decode_row, encode_cell, format_sql_literal, is_valid_numeric_literal,
+    map_mysql_error, query_column_from_column, quote_ident, row_text, row_u64,
+    try_format_sql_literal,
 };
 use crate::query::validate_where_predicate;
 use crate::types::{
@@ -2031,9 +2032,15 @@ pub async fn fetch_table_data_on(
 
     // The IPC contract uses zero-based pages (page 0 is the first page), matching
     // the React workbench and mock server.
-    let page = request.page;
-    let page_size = request.page_size.clamp(1, 5000);
-    let offset = u64::from(page).saturating_mul(u64::from(page_size));
+    // The UI defaults to 1,000 rows per page; callers may omit pageSize or pass
+    // 0 to select that safe default. Keep the hard cap at 5,000 rows.
+    let requested_page_size = request.page_size.unwrap_or(1_000);
+    let page_size = if requested_page_size == 0 {
+        1_000
+    } else {
+        requested_page_size.clamp(1, 5_000)
+    };
+    let requested_page = request.page;
     let qualified = format!("{}.{}", quote_ident(&schema)?, quote_ident(&request.table)?);
     let where_clause = request
         .where_clause
@@ -2057,7 +2064,15 @@ pub async fn fetch_table_data_on(
         let total_rows = conn
             .query_first::<u64, _>(count_sql)
             .await
-            .map_err(|error| map_mysql_error(error, "query"))?;
+            .map_err(|error| map_mysql_error(error, "query"))?
+            .unwrap_or(0);
+        let total_pages = if total_rows == 0 {
+            1
+        } else {
+            total_rows.div_ceil(u64::from(page_size))
+        };
+        let page = u64::from(requested_page).min(total_pages.saturating_sub(1)) as u32;
+        let offset = u64::from(page).saturating_mul(u64::from(page_size));
 
         let order_sql = if order_parts.is_empty() {
             String::new()
@@ -2067,33 +2082,37 @@ pub async fn fetch_table_data_on(
         let select_sql =
             format!("SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT ? OFFSET ?");
 
-        let mut result = conn
-            .exec_iter(select_sql, (page_size as u64, offset))
-            .await
-            .map_err(|error| map_mysql_error(error, "query"))?;
-        let wire_columns = result
-            .columns()
-            .map(|slice| slice.to_vec())
-            .unwrap_or_default();
-        let query_columns = wire_columns
+        let (wire_columns, rows) = {
+            let mut result = conn
+                .exec_iter(select_sql, (page_size as u64, offset))
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))?;
+            let wire_columns = result
+                .columns()
+                .map(|slice| slice.to_vec())
+                .unwrap_or_default();
+            let mut rows = Vec::new();
+            while let Some(row) = result
+                .next()
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))?
+            {
+                rows.push(decode_row(&row));
+            }
+            let _ = result.drop_result().await;
+            (wire_columns, rows)
+        };
+        let mut query_columns = wire_columns
             .iter()
             .map(query_column_from_column)
             .collect::<Vec<_>>();
-        let mut rows = Vec::new();
-        while let Some(row) = result
-            .next()
-            .await
-            .map_err(|error| map_mysql_error(error, "query"))?
-        {
-            rows.push(decode_row(&row));
-        }
-        let _ = result.drop_result().await;
-        Ok::<_, AppError>((total_rows, query_columns, rows))
+        attach_column_comments(&mut conn, &wire_columns, &mut query_columns).await?;
+        Ok::<_, AppError>((page, total_rows, query_columns, rows))
     };
-    let (total_rows, query_columns, rows) = match snapshot_result.await {
-        Ok(values) => {
+    let (page, total_rows, query_columns, rows) = match snapshot_result.await {
+        Ok((page, total_rows, query_columns, rows)) => {
             let _ = conn.query_drop("COMMIT").await;
-            values
+            (page, total_rows, query_columns, rows)
         }
         Err(error) => {
             let _ = conn.query_drop("ROLLBACK").await;
@@ -2105,7 +2124,7 @@ pub async fn fetch_table_data_on(
         columns: query_columns,
         rows,
         primary_key_columns,
-        total_rows,
+        total_rows: Some(total_rows),
         page,
         page_size,
         execution_time_ms: started.elapsed().as_millis() as u64,

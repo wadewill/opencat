@@ -59,16 +59,35 @@ describe("TableDataView", () => {
     const fetchSpy = vi.spyOn(ipc, "fetchTableData");
     const tab = await setupTable("benchmark_10000");
     render(<Harness tabId={tab.id} />);
-    await screen.findByText("1–100 / 10,000 行");
-    expect(fetchSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 0, pageSize: 100 }));
+    expect(await screen.findByText("1–1,000 / 10,000 行", {}, { timeout: 30_000 })).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 0, pageSize: 1000 }));
 
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     await waitFor(() => expect(useTabStore.getState().tabs[0]).toMatchObject({ page: 1 }));
     await waitFor(() =>
-      expect(fetchSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 1, pageSize: 100 })),
+      expect(fetchSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 1, pageSize: 1000 })),
     );
-    await screen.findByText("101–200 / 10,000 行");
+    expect(await screen.findByText("1,001–2,000 / 10,000 行", {}, { timeout: 30_000 })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("当前页码"), { target: { value: "10" } });
+    fireEvent.keyDown(screen.getByLabelText("当前页码"), { key: "Enter" });
+    await waitFor(() => expect(useTabStore.getState().tabs[0]).toMatchObject({ page: 9 }));
+    expect(await screen.findByText("9,001–10,000 / 10,000 行", {}, { timeout: 30_000 })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("每页行数"), { target: { value: "5000" } });
+    await waitFor(() => expect(useTabStore.getState().tabs[0]).toMatchObject({ page: 0, pageSize: 5000 }));
+    expect(await screen.findByText("1–5,000 / 10,000 行", {}, { timeout: 30_000 })).toBeInTheDocument();
     fetchSpy.mockRestore();
+  });
+
+  it("shows optional Chinese column comments and allows hiding them", async () => {
+    const tab = await setupTable("users");
+    render(<Harness tabId={tab.id} />);
+    expect(await screen.findByTestId("column-comment-name", {}, { timeout: 30_000 })).toHaveTextContent("姓名，支持中文与 Emoji");
+    fireEvent.click(screen.getByRole("button", { name: "隐藏注释" }));
+    expect(screen.queryByTestId("column-comment-name")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "显示注释" }));
+    expect(await screen.findByTestId("column-comment-name", {}, { timeout: 30_000 })).toBeInTheDocument();
   });
 
   it("adds, edits rows, previews generated SQL, and commits", async () => {

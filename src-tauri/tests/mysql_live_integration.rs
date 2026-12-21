@@ -597,7 +597,7 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
             schema: Some("opencat_test".to_string()),
             table: "users_cjk".to_string(),
             page: 0,
-            page_size: 100,
+            page_size: Some(100),
             sorts: vec![SortSpec {
                 column: "id".to_string(),
                 direction: SortDirection::Asc,
@@ -611,6 +611,12 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
     assert_eq!(users.rows.len(), 7);
     let name_idx = column_index(&users.columns, "name");
     let bio_idx = column_index(&users.columns, "bio");
+    assert_eq!(
+        users.columns[name_idx].comment.as_deref(),
+        Some("用户姓名"),
+        "table-data columns should include MySQL COMMENT metadata"
+    );
+    assert_eq!(users.columns[bio_idx].comment.as_deref(), Some("个人简介"));
     assert_eq!(
         cell_text(row_cell(&users.rows[0], name_idx)),
         Some("陈知远")
@@ -654,7 +660,7 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
             schema: Some("opencat_test".to_string()),
             table: "all_types_showcase".to_string(),
             page: 0,
-            page_size: 100,
+            page_size: Some(100),
             sorts: vec![SortSpec {
                 column: "id".to_string(),
                 direction: SortDirection::Asc,
@@ -791,7 +797,7 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
             schema: Some("opencat_test".to_string()),
             table: "benchmark_wide_10k".to_string(),
             page: 0,
-            page_size: 500,
+            page_size: Some(500),
             sorts: vec![SortSpec {
                 column: "id".to_string(),
                 direction: SortDirection::Asc,
@@ -804,6 +810,12 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
     assert_eq!(page1.total_rows, Some(10_000));
     assert_eq!(page1.columns.len(), 25);
     assert_eq!(page1.rows.len(), 500);
+    assert_eq!(
+        page1.columns[column_index(&page1.columns, "title_zh")]
+            .comment
+            .as_deref(),
+        Some("中文标题")
+    );
     assert_eq!(
         row_cell(&page1.rows[0], column_index(&page1.columns, "id")),
         &CellValue::Number {
@@ -824,7 +836,7 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
             schema: Some("opencat_test".to_string()),
             table: "benchmark_wide_10k".to_string(),
             page: 19,
-            page_size: 500,
+            page_size: Some(500),
             sorts: vec![SortSpec {
                 column: "id".to_string(),
                 direction: SortDirection::Asc,
@@ -856,7 +868,7 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
             schema: Some("opencat_test".to_string()),
             table: "benchmark_wide_10k".to_string(),
             page: 0,
-            page_size: 10,
+            page_size: Some(10),
             sorts: vec![SortSpec {
                 column: "id".to_string(),
                 direction: SortDirection::Desc,
@@ -880,7 +892,7 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
             schema: Some("opencat_test".to_string()),
             table: "benchmark_wide_10k".to_string(),
             page: 0,
-            page_size: 500,
+            page_size: Some(500),
             sorts: vec![SortSpec {
                 column: "id".to_string(),
                 direction: SortDirection::Asc,
@@ -905,7 +917,7 @@ async fn fetch_table_data_is_lossless_for_cjk_emoji_and_all_types() {
             schema: Some("opencat_test".to_string()),
             table: "benchmark_wide_10k".to_string(),
             page: 0,
-            page_size: 500,
+            page_size: Some(500),
             sorts: Vec::new(),
             where_clause: None,
         },
@@ -1003,7 +1015,7 @@ async fn apply_table_changes_is_transactional_and_guards_no_pk_tables() {
             schema: Some(schema_name.to_string()),
             table: "users_cjk".to_string(),
             page: 0,
-            page_size: 100,
+            page_size: Some(100),
             sorts: Vec::new(),
             where_clause: Some("name = '预览专用 🚀'".to_string()),
         },
@@ -1083,7 +1095,7 @@ async fn apply_table_changes_is_transactional_and_guards_no_pk_tables() {
             schema: Some(schema_name.to_string()),
             table: "users_cjk".to_string(),
             page: 0,
-            page_size: 100,
+            page_size: Some(100),
             sorts: Vec::new(),
             where_clause: Some("id = 101".to_string()),
         },
@@ -1128,7 +1140,7 @@ async fn apply_table_changes_is_transactional_and_guards_no_pk_tables() {
             schema: Some(schema_name.to_string()),
             table: "users_cjk".to_string(),
             page: 0,
-            page_size: 100,
+            page_size: Some(100),
             sorts: Vec::new(),
             where_clause: Some("id = 101".to_string()),
         },
@@ -1205,7 +1217,7 @@ async fn apply_table_changes_is_transactional_and_guards_no_pk_tables() {
             schema: Some(schema_name.to_string()),
             table: "users_cjk".to_string(),
             page: 0,
-            page_size: 100,
+            page_size: Some(100),
             sorts: Vec::new(),
             where_clause: Some("id = 102".to_string()),
         },
@@ -1247,6 +1259,56 @@ async fn apply_table_changes_is_transactional_and_guards_no_pk_tables() {
 #[tokio::test]
 async fn multi_query_errors_and_query_cancellation() {
     let (manager, dir, config) = create_manager().await;
+
+    // An omitted max_rows budget is bounded to 1,000 rows so an accidental
+    // SELECT * cannot materialize an unbounded table result.
+    let default_capped = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: "default-cap-1000".to_string(),
+            schema: Some("opencat_test".to_string()),
+            sql: "SELECT * FROM benchmark_wide_10k ORDER BY id".to_string(),
+            max_rows: None,
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect("default capped SELECT *");
+    assert_eq!(default_capped.results[0].row_count, 1_000);
+    assert!(default_capped.results[0].truncated);
+    assert_eq!(
+        default_capped.results[0].columns
+            [column_index(&default_capped.results[0].columns, "title_zh")]
+        .comment
+        .as_deref(),
+        Some("中文标题")
+    );
+    assert_eq!(
+        default_capped.results[0]
+            .rows
+            .last()
+            .map(|row| { row_cell(row, column_index(&default_capped.results[0].columns, "id")) }),
+        Some(&CellValue::Number {
+            value: "1000".to_string()
+        })
+    );
+
+    let explicit_larger = query::execute_multi_query_on(
+        &manager,
+        MultiQueryRequest {
+            connection_id: config.id.clone(),
+            query_id: "explicit-1500".to_string(),
+            schema: Some("opencat_test".to_string()),
+            sql: "SELECT id FROM benchmark_wide_10k ORDER BY id".to_string(),
+            max_rows: Some(1_500),
+            timeout_ms: None,
+        },
+    )
+    .await
+    .expect("explicit larger row budget");
+    assert_eq!(explicit_larger.results[0].row_count, 1_500);
+    assert!(explicit_larger.results[0].truncated);
 
     let response = query::execute_multi_query_on(
         &manager,
@@ -1694,7 +1756,7 @@ async fn composite_primary_keys_are_required_for_update_and_delete() {
             schema: Some(tmp_db.clone()),
             table: "pk_pairs".to_string(),
             page: 0,
-            page_size: 10,
+            page_size: Some(10),
             sorts: Vec::new(),
             where_clause: None,
         },
@@ -1920,7 +1982,7 @@ async fn fetched_table_count_and_page_share_a_consistent_snapshot() {
             schema: Some(tmp_db.clone()),
             table: "snap_t".to_string(),
             page: 0,
-            page_size: 2,
+            page_size: Some(2),
             sorts: vec![SortSpec {
                 column: "id".to_string(),
                 direction: SortDirection::Asc,
@@ -1934,6 +1996,29 @@ async fn fetched_table_count_and_page_share_a_consistent_snapshot() {
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.page, 0);
     assert_eq!(page.page_size, 2);
+
+    // Omitted/zero pageSize uses the safe 1,000-row default and out-of-range
+    // page indexes clamp to the last page instead of returning a blank page.
+    let default_page = schema::fetch_table_data_on(
+        &manager,
+        TableDataRequest {
+            connection_id: config.id.clone(),
+            schema: Some(tmp_db.clone()),
+            table: "snap_t".to_string(),
+            page: 99,
+            page_size: None,
+            sorts: vec![SortSpec {
+                column: "id".to_string(),
+                direction: SortDirection::Asc,
+            }],
+            where_clause: None,
+        },
+    )
+    .await
+    .expect("fetch default page");
+    assert_eq!(default_page.page_size, 1_000);
+    assert_eq!(default_page.page, 0);
+    assert_eq!(default_page.rows.len(), 3);
 
     schema::drop_database_on(&manager, &config.id, &tmp_db)
         .await

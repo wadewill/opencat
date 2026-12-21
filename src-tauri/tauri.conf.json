@@ -74,6 +74,14 @@
       "wix": {
         "language": ["en-US", "zh-CN"]
       }
+    },
+    "linux": {
+      "deb": {
+        "section": "devel"
+      },
+      "rpm": {
+        "release": "1"
+      }
     }
   }
 }

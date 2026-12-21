@@ -22,7 +22,13 @@ import DataGrid, { type GridRowMeta } from "../../components/DataGrid";
 import { ExportModal } from "../../components/ExportModal";
 import { Button } from "../../components/ui/Button";
 import { Modal } from "../../components/ui/Modal";
-import { cellKey, formatDuration, formatNumber, quoteIdent } from "../../lib/utils";
+import {
+  TABLE_PAGE_SIZE_OPTIONS,
+  cellKey,
+  formatDuration,
+  formatNumber,
+  quoteIdent,
+} from "../../lib/utils";
 import { reportIpcError, useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useTabStore, type TableDataTab } from "../../stores/useTabStore";
@@ -70,6 +76,14 @@ export function TableDataView({ tab }: TableDataViewProps) {
   const [committing, setCommitting] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [pageDraft, setPageDraft] = useState(String(tab.page + 1));
+  const [showColumnComments, setShowColumnComments] = useState(() => {
+    try {
+      return window.localStorage.getItem("opencat.showColumnComments") !== "false";
+    } catch {
+      return true;
+    }
+  });
   const requestSerial = useRef(0);
 
   const fetchData = useCallback(async (): Promise<void> => {
@@ -106,6 +120,10 @@ export function TableDataView({ tab }: TableDataViewProps) {
     setWhereDraft(tab.whereClause);
   }, [tab.whereClause]);
 
+  useEffect(() => {
+    setPageDraft(String(tab.page + 1));
+  }, [tab.page]);
+
   const primaryKeyColumns = data?.primaryKeyColumns ?? [];
   const hasPrimaryKey = primaryKeyColumns.length > 0;
   const editable = hasPrimaryKey && !connection?.readOnly;
@@ -129,6 +147,33 @@ export function TableDataView({ tab }: TableDataViewProps) {
   const totalPages = Math.max(1, Math.ceil(totalRows / tab.pageSize));
   const startRow = data ? tab.page * tab.pageSize + 1 : 0;
   const endRow = data ? Math.min(tab.page * tab.pageSize + tab.pageSize, totalRows) : 0;
+
+  const goToPage = (rawPage: number): void => {
+    const nextPage = Math.max(0, Math.min(totalPages - 1, Math.trunc(rawPage)));
+    updateTab<TableDataTab>(tab.id, { page: nextPage });
+    setPageDraft(String(nextPage + 1));
+  };
+
+  const commitPageDraft = (): void => {
+    const parsed = Number.parseInt(pageDraft, 10);
+    if (!Number.isFinite(parsed)) {
+      setPageDraft(String(tab.page + 1));
+      return;
+    }
+    goToPage(parsed - 1);
+  };
+
+  const toggleColumnComments = (): void => {
+    setShowColumnComments((previous) => {
+      const next = !previous;
+      try {
+        window.localStorage.setItem("opencat.showColumnComments", String(next));
+      } catch {
+        // Preference persistence is best-effort.
+      }
+      return next;
+    });
+  };
 
   const rowMeta = useMemo<Record<number, GridRowMeta>>(() => {
     const meta: Record<number, GridRowMeta> = {};
@@ -428,6 +473,15 @@ export function TableDataView({ tab }: TableDataViewProps) {
           <Button size="xs" variant="ghost" icon={<RotateCcw size={12} />} onClick={() => setDiscardOpen(true)} disabled={mutationCount === 0}>
             放弃修改
           </Button>
+          <Button
+            size="xs"
+            variant={showColumnComments ? "subtle" : "ghost"}
+            aria-pressed={showColumnComments}
+            onClick={toggleColumnComments}
+            title="显示或隐藏字段中文注释"
+          >
+            {showColumnComments ? "隐藏注释" : "显示注释"}
+          </Button>
           <Button size="xs" variant="ghost" icon={<Download size={12} />} onClick={() => setExportOpen(true)} disabled={!data}>
             导出
           </Button>
@@ -474,6 +528,7 @@ export function TableDataView({ tab }: TableDataViewProps) {
             sort={sort}
             onCellEdit={handleCellEdit}
             testId="table-data-grid"
+            showColumnComments={showColumnComments}
             emptyState={`${tab.table} 中没有符合条件的数据`}
           />
         ) : (
@@ -503,18 +558,32 @@ export function TableDataView({ tab }: TableDataViewProps) {
               onChange={(event) => updateTab<TableDataTab>(tab.id, { pageSize: Number(event.target.value), page: 0 })}
               className="h-6 rounded border border-line bg-surface px-1 font-mono text-[10px] text-ink outline-none"
             >
-              <option value={100}>100</option>
-              <option value={500}>500</option>
-              <option value={1000}>1000</option>
+              {TABLE_PAGE_SIZE_OPTIONS.map((size) => (
+                <option key={size} value={size}>{size}</option>
+              ))}
             </select>
           </label>
-          <Button size="xs" variant="ghost" aria-label="第一页" disabled={tab.page <= 0} onClick={() => updateTab<TableDataTab>(tab.id, { page: 0 })} icon={<ChevronFirst size={13} />} />
-          <Button size="xs" variant="ghost" aria-label="上一页" disabled={tab.page <= 0} onClick={() => updateTab<TableDataTab>(tab.id, { page: Math.max(0, tab.page - 1) })} icon={<ChevronLeft size={13} />} />
-          <span className="min-w-[76px] text-center font-mono tabular-nums text-[10px]">
-            {tab.page + 1} / {totalPages}
-          </span>
-          <Button size="xs" variant="ghost" aria-label="下一页" disabled={tab.page + 1 >= totalPages} onClick={() => updateTab<TableDataTab>(tab.id, { page: Math.min(totalPages - 1, tab.page + 1) })} icon={<ChevronRight size={13} />} />
-          <Button size="xs" variant="ghost" aria-label="最后一页" disabled={tab.page + 1 >= totalPages} onClick={() => updateTab<TableDataTab>(tab.id, { page: totalPages - 1 })} icon={<ChevronLast size={13} />} />
+          <Button size="xs" variant="ghost" aria-label="第一页" disabled={tab.page <= 0} onClick={() => goToPage(0)} icon={<ChevronFirst size={13} />} />
+          <Button size="xs" variant="ghost" aria-label="上一页" disabled={tab.page <= 0} onClick={() => goToPage(tab.page - 1)} icon={<ChevronLeft size={13} />} />
+          <label className="flex items-center gap-1 font-mono text-[10px]">
+            <input
+              aria-label="当前页码"
+              type="number"
+              min={1}
+              max={totalPages}
+              value={pageDraft}
+              onChange={(event) => setPageDraft(event.target.value)}
+              onBlur={commitPageDraft}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") commitPageDraft();
+                if (event.key === "Escape") setPageDraft(String(tab.page + 1));
+              }}
+              className="h-6 w-12 rounded border border-line bg-surface px-1 text-right text-[10px] text-ink outline-none focus:border-accent"
+            />
+            <span>/ {formatNumber(totalPages)}</span>
+          </label>
+          <Button size="xs" variant="ghost" aria-label="下一页" disabled={tab.page + 1 >= totalPages} onClick={() => goToPage(tab.page + 1)} icon={<ChevronRight size={13} />} />
+          <Button size="xs" variant="ghost" aria-label="最后一页" disabled={tab.page + 1 >= totalPages} onClick={() => goToPage(totalPages - 1)} icon={<ChevronLast size={13} />} />
         </div>
       </div>
 

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type { AlterTableOp, QueryResultSet, SortSpec } from "../types/ipc";
+import { DEFAULT_TABLE_PAGE_SIZE } from "../lib/utils";
 
 export type TabType = "table-data" | "table-structure" | "query";
 
@@ -140,7 +141,7 @@ export const useTabStore = create<TabState>((set, get) => ({
       database,
       table,
       page: 0,
-      pageSize: 100,
+      pageSize: DEFAULT_TABLE_PAGE_SIZE,
       sorts: [],
       whereClause: "",
       dirty: false,

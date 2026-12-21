@@ -12,6 +12,7 @@
     "tauri": "tauri",
     "build:mac": "bash scripts/build_macos.sh",
     "build:windows": "pwsh -NoProfile -File scripts/build_windows.ps1",
+    "build:linux": "bash scripts/build_linux.sh",
     "verify:mac": "bash scripts/verify_macos_bundle.sh",
     "verify:ui": "node scripts/ui_verify.mjs"
   },

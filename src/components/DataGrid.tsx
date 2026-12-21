@@ -62,6 +62,8 @@ interface DataGridProps {
   showRowNumbers?: boolean;
   emptyState?: React.ReactNode;
   testId?: string;
+  /** Show optional MySQL column comments beneath column names. */
+  showColumnComments?: boolean;
 }
 
 function isLongValue(value: CellValue): boolean {
@@ -130,6 +132,10 @@ function estimateWidths(columns: QueryColumn[], rows: CellValue[][]): Record<str
             : cell.preview;
       const candidate = Math.min(420, Math.max(80, unicodeDisplayWidth(text.slice(0, 120)) * 7.2 + 34));
       if (candidate > best) best = candidate;
+    }
+    if (column.comment) {
+      const commentWidth = Math.min(420, Math.max(110, unicodeDisplayWidth(column.comment.slice(0, 40)) * 7.2 + 52));
+      if (commentWidth > best) best = commentWidth;
     }
     widths[key] = best;
   }
@@ -458,6 +464,7 @@ export function DataGrid({
   showRowNumbers = true,
   emptyState,
   testId = "data-grid",
+  showColumnComments = true,
 }: DataGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -796,15 +803,28 @@ export function DataGrid({
                   height: `${HEADER_HEIGHT}px`,
                 }}
                 onClick={() => onSort?.(column.name)}
-                title={`${column.name} · ${column.columnType}`}
+                title={showColumnComments && column.comment ? `${column.name} · ${column.columnType} · ${column.comment}` : `${column.name} · ${column.columnType}`}
               >
-                <span className="truncate">{column.name}</span>
-                {column.isPrimaryKey ? <span className="ml-1 shrink-0 font-mono text-[9px] text-warning">PK</span> : null}
-                {isSorted ? (
-                  <span className="ml-1 shrink-0 font-mono text-[10px] text-accent" aria-label={sort?.direction === "asc" ? "升序" : "降序"}>
-                    {sort?.direction === "asc" ? "▲" : "▼"}
-                  </span>
-                ) : null}
+                <div className="flex min-w-0 flex-1 flex-col justify-center leading-tight">
+                  <div className="flex min-w-0 items-center">
+                    <span className="truncate">{column.name}</span>
+                    {column.isPrimaryKey ? <span className="ml-1 shrink-0 font-mono text-[9px] text-warning">PK</span> : null}
+                    {isSorted ? (
+                      <span className="ml-1 shrink-0 font-mono text-[10px] text-accent" aria-label={sort?.direction === "asc" ? "升序" : "降序"}>
+                        {sort?.direction === "asc" ? "▲" : "▼"}
+                      </span>
+                    ) : null}
+                  </div>
+                  {showColumnComments && column.comment ? (
+                    <span
+                      data-testid={`column-comment-${column.name}${duplicateColumnNames.has(column.name) ? `-${index}` : ""}`}
+                      className="truncate text-[9px] font-normal leading-[11px] text-muted"
+                      title={column.comment}
+                    >
+                      {column.comment}
+                    </span>
+                  ) : null}
+                </div>
                 <span
                   role="separator"
                   aria-orientation="vertical"

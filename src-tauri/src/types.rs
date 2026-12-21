@@ -380,6 +380,8 @@ pub struct QueryColumn {
     pub is_primary_key: bool,
     pub is_unsigned: bool,
     pub is_binary: bool,
+    #[serde(default)]
+    pub comment: Option<String>,
     pub table: Option<String>,
     pub schema: Option<String>,
 }
@@ -445,7 +447,8 @@ pub struct TableDataRequest {
     pub schema: Option<String>,
     pub table: String,
     pub page: u32,
-    pub page_size: u32,
+    #[serde(default)]
+    pub page_size: Option<u32>,
     pub sorts: Vec<SortSpec>,
     pub where_clause: Option<String>,
 }

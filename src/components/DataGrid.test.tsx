@@ -209,3 +209,19 @@ describe("DataGrid duplicate columns, NULL/empty semantics, and binary labels", 
     expect(elapsed).toBeLessThan(4000);
   });
 });
+
+describe("DataGrid column comments", () => {
+  it("renders optional MySQL comments as header hints and lets callers hide them", () => {
+    const commented: QueryColumn[] = [
+      { name: "id", columnType: "bigint unsigned", dataType: "bigint", nullable: false, isPrimaryKey: true, isUnsigned: true, isBinary: false, comment: "用户主键 ID" },
+      { name: "name", columnType: "varchar(120)", dataType: "varchar", nullable: false, isPrimaryKey: false, isUnsigned: false, isBinary: false, comment: null },
+    ];
+    const { rerender } = render(<DataGrid columns={commented} rows={[[{ kind: "number", value: "1" }, { kind: "text", value: "陈知远" }]]} />);
+    expect(screen.getByTestId("column-comment-id")).toHaveTextContent("用户主键 ID");
+    expect(screen.queryByTestId("column-comment-name")).not.toBeInTheDocument();
+    expect(screen.getByTestId("header-id")).toHaveAttribute("title", expect.stringContaining("用户主键 ID"));
+
+    rerender(<DataGrid columns={commented} rows={[[{ kind: "number", value: "1" }, { kind: "text", value: "陈知远" }]]} showColumnComments={false} />);
+    expect(screen.queryByTestId("column-comment-id")).not.toBeInTheDocument();
+  });
+});

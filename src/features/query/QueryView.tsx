@@ -2,6 +2,8 @@ import { format } from "sql-formatter";
 import {
   AlignLeft,
   Bookmark,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Database,
   Download,
@@ -22,7 +24,7 @@ import DataGrid from "../../components/DataGrid";
 import { ExportModal } from "../../components/ExportModal";
 import { Button } from "../../components/ui/Button";
 import { Modal } from "../../components/ui/Modal";
-import { formatDateTime, formatDuration, formatNumber, isEditableTarget } from "../../lib/utils";
+import { DEFAULT_QUERY_PAGE_SIZE, formatDateTime, formatDuration, formatNumber, isEditableTarget } from "../../lib/utils";
 import { isReadOnlySql } from "../../lib/sql";
 import { reportIpcError, useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
@@ -44,6 +46,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   const databases = caches[tab.connectionId]?.databases ?? [];
 
   const [activeResultIndex, setActiveResultIndex] = useState(0);
+  const [resultPage, setResultPage] = useState(0);
   const [activePane, setActivePane] = useState<"results" | "messages">("results");
   const editorRef = useRef<SqlEditorHandle>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -157,6 +160,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
         results: [],
       });
       setActiveResultIndex(0);
+      setResultPage(0);
       setActivePane("results");
       try {
         const response = await ipc.executeMultiQuery({
@@ -353,6 +357,14 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   }, [active, execute, runAll]);
 
   const activeResult: QueryResultSet | undefined = activePane === "results" ? tab.results[activeResultIndex] : undefined;
+  const resultPageSize = DEFAULT_QUERY_PAGE_SIZE;
+  const resultPageCount = Math.max(1, Math.ceil((activeResult?.rows.length ?? 0) / resultPageSize));
+  const safeResultPage = Math.min(resultPage, resultPageCount - 1);
+  const activeResultRows = useMemo(() => {
+    if (!activeResult) return [];
+    const start = safeResultPage * resultPageSize;
+    return activeResult.rows.slice(start, start + resultPageSize);
+  }, [activeResult, safeResultPage]);
   const exportResult = exportIndex !== null ? tab.results[exportIndex] ?? null : activeResult ?? null;
   const exportSql = exportResult?.statement ?? tab.messageSummary?.sql ?? tab.sqlText;
   const canExport = Boolean(exportResult && exportResult.columns.length > 0);
@@ -443,6 +455,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
                   onClick={() => {
                     setActivePane("results");
                     setActiveResultIndex(index);
+                    setResultPage(0);
                   }}
                   className={cn(
                     "relative inline-flex h-8 max-w-[180px] items-center gap-1.5 rounded-t-md px-3 text-[11px] font-medium transition-colors",
@@ -469,9 +482,6 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
                 {tab.error ? <span className="h-1.5 w-1.5 rounded-full bg-danger" /> : null}
               </button>
               <div className="ml-auto flex h-8 items-center gap-1.5 pb-1">
-                {activeResult?.truncated ? (
-                  <span className="rounded bg-warning/15 px-2 py-0.5 text-[10px] text-warning">结果已截断，仅展示前 {formatNumber(activeResult.rowCount)} 行</span>
-                ) : null}
                 {activeResult ? <span className="font-mono text-[10px] text-muted">{formatDuration(activeResult.executionTimeMs)}</span> : null}
                 <Button size="xs" variant="ghost" icon={<Download size={12} />} disabled={!canExport} onClick={() => setExportIndex(activeResultIndex)}>
                   导出
@@ -488,14 +498,36 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
                 </div>
               ) : null}
               {activePane === "results" && activeResult ? (
-                <DataGrid
-                  columns={activeResult.columns}
-                  rows={activeResult.rows}
-                  height="100%"
-                  showRowNumbers
-                  testId="query-result-grid"
-                  emptyState="查询成功，返回 0 行"
-                />
+                <div className="flex h-full min-h-0 flex-col">
+                  {activeResult.truncated ? (
+                    <div
+                      className="flex shrink-0 items-center justify-between gap-2 border-b border-warning/25 bg-warning/10 px-3 py-1.5 text-[10px] text-warning"
+                      data-testid="query-truncated-banner"
+                    >
+                      <span>结果已按安全上限截断，仅展示前 {formatNumber(activeResult.rowCount)} 行；可在 SQL 中增加 LIMIT / OFFSET 翻页查看后续数据。</span>
+                    </div>
+                  ) : null}
+                  <div className="min-h-0 flex-1">
+                    <DataGrid
+                      columns={activeResult.columns}
+                      rows={activeResultRows}
+                      height="100%"
+                      showRowNumbers
+                      testId="query-result-grid"
+                      emptyState="查询成功，返回 0 行"
+                    />
+                  </div>
+                  <div className="flex h-9 shrink-0 items-center justify-between border-t border-line bg-raised/40 px-3 text-[11px] text-muted">
+                    <span className="tabular-nums">
+                      第 {formatNumber(safeResultPage * resultPageSize + (activeResultRows.length > 0 ? 1 : 0))}–{formatNumber(Math.min((safeResultPage + 1) * resultPageSize, activeResult.rows.length))} 行 / 共 {formatNumber(activeResult.rows.length)} 行
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button size="xs" variant="ghost" aria-label="查询结果上一页" disabled={safeResultPage <= 0} onClick={() => setResultPage((page) => Math.max(0, page - 1))} icon={<ChevronLeft size={13} />} />
+                      <span className="min-w-[64px] text-center font-mono tabular-nums text-[10px]">{safeResultPage + 1} / {resultPageCount}</span>
+                      <Button size="xs" variant="ghost" aria-label="查询结果下一页" disabled={safeResultPage + 1 >= resultPageCount} onClick={() => setResultPage((page) => Math.min(resultPageCount - 1, page + 1))} icon={<ChevronRight size={13} />} />
+                    </div>
+                  </div>
+                </div>
               ) : null}
               {activePane === "messages" ? (
                 <div className="h-full overflow-auto p-4" data-testid="query-messages">

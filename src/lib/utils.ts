@@ -1,5 +1,14 @@
 import type { CellValue, QueryColumn } from "../types/ipc";
 
+/** Default page size for the table-data browser (keeps initial loads bounded). */
+export const DEFAULT_TABLE_PAGE_SIZE = 1_000;
+export const MAX_TABLE_PAGE_SIZE = 5_000;
+export const DEFAULT_QUERY_PAGE_SIZE = 1_000;
+export const TABLE_PAGE_SIZE_OPTIONS = [100, 500, 1_000, 2_000, 5_000] as const;
+
+/** Default safety budget for ad-hoc SELECT results without an explicit LIMIT. */
+export const DEFAULT_QUERY_ROW_LIMIT = 1_000;
+
 export function cn(...values: Array<string | false | null | undefined>): string {
   return values.filter(Boolean).join(" ");
 }
