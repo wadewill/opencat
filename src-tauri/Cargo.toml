@@ -3,6 +3,7 @@ name = "opencat"
 version = "0.1.0"
 description = "OpenCat — a native, crash-safe MySQL desktop client"
 authors = ["OpenCat"]
+license-file = "../LICENSE"
 edition = "2021"
 rust-version = "1.84.1"
 

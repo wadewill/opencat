@@ -136,4 +136,4 @@ Code signing is optional: unsigned builds work for local use and CI smoke tests.
 
 ## License
 
-No license file is currently included. If you intend to distribute OpenCat publicly, add a license appropriate for your goals.
+OpenCat is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE) for full terms and conditions.

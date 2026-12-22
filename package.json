@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "OpenCat — a fast, native MySQL desktop client built with Tauri v2 and React.",
   "scripts": {
     "dev": "vite",

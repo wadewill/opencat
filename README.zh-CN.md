@@ -136,4 +136,4 @@ cargo test --manifest-path src-tauri/Cargo.toml --test mysql_live_integration --
 
 ## 许可证
 
-当前仓库暂未包含 License 文件。如计划公开发布，请根据实际目标补充合适的开源许可证。
+OpenCat 采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`LicenseRef-MITNC-1.0`）协议发布，完整条款见 [LICENSE](LICENSE)。
