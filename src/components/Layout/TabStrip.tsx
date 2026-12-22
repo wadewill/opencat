@@ -1,7 +1,8 @@
-import { Columns3, Copy, FileCode2, Table2, X } from "lucide-react";
+import { Columns3, Copy, FileCode2, Plus, Table2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
+import { useConnectionStore } from "../../stores/useConnectionStore";
 import { isTabDirty, useTabStore, type WorkspaceTab } from "../../stores/useTabStore";
 
 function tabIcon(tab: WorkspaceTab) {
@@ -10,12 +11,25 @@ function tabIcon(tab: WorkspaceTab) {
   return <FileCode2 size={13} />;
 }
 
-export function TabStrip() {
+interface TabStripProps {
+  onNewQuery?: () => void;
+}
+
+export function TabStrip({ onNewQuery }: TabStripProps) {
   const tabs = useTabStore((state) => state.tabs);
   const activeTabId = useTabStore((state) => state.activeTabId);
   const setActiveTab = useTabStore((state) => state.setActiveTab);
   const requestCloseTab = useTabStore((state) => state.requestCloseTab);
   const requestCloseOthers = useTabStore((state) => state.requestCloseOthers);
+
+  const selectTab = useCallback(
+    (tab: WorkspaceTab): void => {
+      useConnectionStore.getState().selectConnection(tab.connectionId);
+      if (tab.database) useConnectionStore.getState().setSelectedDatabase(tab.connectionId, tab.database);
+      setActiveTab(tab.id);
+    },
+    [setActiveTab],
+  );
   const trackRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const tabElementRefs = useRef(new Map<string, HTMLDivElement>());
@@ -66,6 +80,11 @@ export function TabStrip() {
   useEffect(() => {
     if (!contextMenu) return;
     const close = (): void => setContextMenu(null);
+    const closeOnPointer = (event: PointerEvent): void => {
+      const target = event.target;
+      if (target instanceof Node && menuRef.current?.contains(target)) return;
+      close();
+    };
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === "Escape") {
         close();
@@ -93,13 +112,15 @@ export function TabStrip() {
       else nextIndex = items.length - 1;
       items[nextIndex]?.focus();
     };
-    window.addEventListener("pointerdown", close);
+    window.addEventListener("pointerdown", closeOnPointer);
     window.addEventListener("keydown", onKey);
     window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
     return () => {
-      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("pointerdown", closeOnPointer);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
     };
   }, [contextMenu]);
 
@@ -135,87 +156,101 @@ export function TabStrip() {
           ‹
         </button>
       ) : null}
-      <div
-        ref={trackRef}
-        role="tablist"
-        aria-label="工作区标签页"
-        onScroll={syncOverflow}
-        className="flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto overflow-y-hidden px-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-      >
-        {tabs.map((tab) => {
-          const active = tab.id === activeTabId;
-          const dirty = isTabDirty(tab);
-          return (
-            <div
-              key={tab.id}
-              ref={(element) => {
-                if (element) tabElementRefs.current.set(tab.id, element);
-                else tabElementRefs.current.delete(tab.id);
-              }}
-              role="tab"
-              aria-selected={active}
-              tabIndex={active ? 0 : -1}
-              data-testid={`tab-${tab.id}`}
-              onClick={() => setActiveTab(tab.id)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
+      <div className="flex h-full min-w-0 flex-1 items-end overflow-hidden">
+        <div
+          ref={trackRef}
+          role="tablist"
+          aria-label="工作区标签页"
+          onScroll={syncOverflow}
+          className="flex min-w-0 items-end gap-0.5 overflow-x-auto overflow-y-hidden px-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {tabs.map((tab) => {
+            const active = tab.id === activeTabId;
+            const dirty = isTabDirty(tab);
+            return (
+              <div
+                key={tab.id}
+                ref={(element) => {
+                  if (element) tabElementRefs.current.set(tab.id, element);
+                  else tabElementRefs.current.delete(tab.id);
+                }}
+                role="tab"
+                aria-selected={active}
+                tabIndex={active ? 0 : -1}
+                data-testid={`tab-${tab.id}`}
+                onClick={() => selectTab(tab)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    selectTab(tab);
+                  }
+                }}
+                onAuxClick={(event) => {
+                  if (event.button === 1) requestCloseTab(tab.id);
+                }}
+                onContextMenu={(event) => {
                   event.preventDefault();
-                  setActiveTab(tab.id);
-                }
-              }}
-              onAuxClick={(event) => {
-                if (event.button === 1) requestCloseTab(tab.id);
-              }}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                setContextMenu({
-                  x: event.clientX,
-                  y: event.clientY,
-                  tabId: tab.id,
-                  title: tab.title,
-                });
-              }}
-              className={cn(
-                "group relative flex h-8 min-w-[112px] max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md border border-b-0 px-2.5 text-[11px] transition-colors",
-                active
-                  ? "border-line bg-surface text-ink shadow-[0_-1px_2px_rgb(15_23_42/0.03)]"
-                  : "border-transparent bg-transparent text-muted hover:bg-raised/70 hover:text-ink",
-              )}
-              title={`${tab.title}${dirty ? " · 未保存" : ""}`}
-            >
-              <span className={cn("shrink-0", active ? "text-accent" : "text-muted/70")}>{tabIcon(tab)}</span>
-              <span className="min-w-0 flex-1 truncate">{tab.title}</span>
-              {dirty ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" data-testid={`tab-dirty-${tab.id}`} title="有未保存修改" /> : null}
-              <button
-                type="button"
-                aria-label={`关闭 ${tab.title}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  requestCloseTab(tab.id);
+                  setContextMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    tabId: tab.id,
+                    title: tab.title,
+                  });
                 }}
                 className={cn(
-                  "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-raised hover:text-ink",
-                  active ? "opacity-70" : "opacity-0 group-hover:opacity-100",
+                  "group relative flex h-8 min-w-[112px] max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md border border-b-0 px-2.5 text-[11px] transition-colors",
+                  active
+                    ? "border-line bg-surface text-ink shadow-[0_-1px_2px_rgb(15_23_42/0.03)]"
+                    : "border-transparent bg-transparent text-muted hover:bg-raised/70 hover:text-ink",
                 )}
+                title={`${tab.title}${dirty ? " · 未保存" : ""}`}
               >
-                <X size={11} />
-              </button>
-              {active ? <span className="absolute inset-x-0 bottom-0 h-0.5 bg-accent" /> : null}
-            </div>
-          );
-        })}
+                <span className={cn("shrink-0", active ? "text-accent" : "text-muted/70")}>{tabIcon(tab)}</span>
+                <span className="min-w-0 flex-1 truncate">{tab.title}</span>
+                {dirty ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" data-testid={`tab-dirty-${tab.id}`} title="有未保存修改" /> : null}
+                <button
+                  type="button"
+                  aria-label={`关闭 ${tab.title}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    requestCloseTab(tab.id);
+                  }}
+                  className={cn(
+                    "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-raised hover:text-ink",
+                    active ? "opacity-70" : "opacity-0 group-hover:opacity-100",
+                  )}
+                >
+                  <X size={11} />
+                </button>
+                {active ? <span className="absolute inset-x-0 bottom-0 h-0.5 bg-accent" /> : null}
+              </div>
+            );
+          })}
+        </div>
+        {overflowing ? (
+          <button
+            type="button"
+            aria-label="向右滚动标签"
+            disabled={!canScrollRight}
+            onClick={() => scrollBy(1)}
+            className="flex h-full w-6 shrink-0 items-center justify-center text-muted hover:bg-raised disabled:opacity-30"
+          >
+            ›
+          </button>
+        ) : null}
+        {onNewQuery ? (
+          <button
+            type="button"
+            aria-label="新建查询"
+            title="新建查询 (⌘/Ctrl+T)"
+            data-testid="tab-strip-new-query"
+            onClick={onNewQuery}
+            className="mx-1 flex h-6 w-6 shrink-0 items-center justify-center self-center rounded-md text-muted transition-colors hover:bg-raised hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
+          >
+            <Plus size={14} />
+          </button>
+        ) : null}
       </div>
-      {overflowing ? (
-        <button
-          type="button"
-          aria-label="向右滚动标签"
-          disabled={!canScrollRight}
-          onClick={() => scrollBy(1)}
-          className="flex h-full w-6 shrink-0 items-center justify-center text-muted hover:bg-raised disabled:opacity-30"
-        >
-          ›
-        </button>
-      ) : null}
       {contextMenu ? (
         <div
           ref={menuRef}

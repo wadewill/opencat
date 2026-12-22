@@ -63,8 +63,10 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   const caches = useConnectionStore((state) => state.caches);
   const filterQuery = useConnectionStore((state) => state.filterQuery);
   const setFilterQuery = useConnectionStore((state) => state.setFilterQuery);
+  const setSelectedDatabase = useConnectionStore((state) => state.setSelectedDatabase);
   const setExpanded = useConnectionStore((state) => state.setExpanded);
   const selectedConnectionId = useConnectionStore((state) => state.selectedConnectionId);
+  const selectedDatabase = useConnectionStore((state) => state.selectedDatabase);
   const setStatus = useConnectionStore((state) => state.setStatus);
   const setConnections = useConnectionStore((state) => state.setConnections);
   const removeConnection = useConnectionStore((state) => state.removeConnection);
@@ -273,13 +275,17 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   // invalidated every `DatabaseNode` on each parent render.
   const handleToggleDatabase = useCallback(
     (connectionId: string, database: string): void => {
+      useConnectionStore.getState().selectConnection(connectionId);
+      setSelectedDatabase(connectionId, database);
       void toggleDatabaseNode(connectionId, database);
     },
-    [toggleDatabaseNode],
+    [setSelectedDatabase, toggleDatabaseNode],
   );
 
   const handleOpenTable = useCallback(
     (connectionId: string, database: string, table: string, mode: "data" | "structure"): void => {
+      useConnectionStore.getState().selectConnection(connectionId);
+      useConnectionStore.getState().setSelectedDatabase(connectionId, database);
       if (mode === "data") useTabStore.getState().openTableData({ connectionId, database, table });
       else useTabStore.getState().openTableStructure({ connectionId, database, table });
     },
@@ -287,6 +293,8 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   );
 
   const handleOpenView = useCallback((connectionId: string, database: string, view: string): void => {
+    useConnectionStore.getState().selectConnection(connectionId);
+    useConnectionStore.getState().setSelectedDatabase(connectionId, database);
     useTabStore.getState().openTableData({ connectionId, database, table: view });
   }, []);
 
@@ -493,7 +501,15 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
           if (connection) setConnectionModal({ open: true, mode: "duplicate", connection });
         } },
         { label: "新建数据库", icon: <FolderPlus size={13} />, disabled: readOnly, action: () => setCreateDbTarget(connectionId) },
-        { label: "新建查询", icon: <Terminal size={13} />, action: () => openQuery(connectionId, connection?.database ?? null) },
+        {
+          label: "新建查询",
+          icon: <Terminal size={13} />,
+          action: () =>
+            openQuery(
+              connectionId,
+              useConnectionStore.getState().selectedDatabase[connectionId] ?? connection?.database ?? null,
+            ),
+        },
         { label: "刷新", icon: <RefreshCw size={13} />, action: () => void handleRefreshConnection(connectionId) },
         {
           label: "删除连接",
@@ -732,6 +748,10 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
                               <DatabaseNode
                                 connectionId={connection.id}
                                 database={database}
+                                selected={
+                                  selectedConnectionId === connection.id &&
+                                  selectedDatabase[connection.id] === database.name
+                                }
                                 expanded={dbOpen}
                                 loading={dbLoading}
                                 filterQuery={filterQuery}
@@ -904,6 +924,7 @@ function databaseVisibility(database: string, cache: SchemaCacheEntry, query: st
 interface DatabaseNodeProps {
   connectionId: string;
   database: DatabaseInfo;
+  selected: boolean;
   expanded: boolean;
   loading: boolean;
   filterQuery: string;
@@ -917,6 +938,7 @@ interface DatabaseNodeProps {
 const DatabaseNode = memo(function DatabaseNode({
   connectionId,
   database,
+  selected,
   expanded,
   loading,
   filterQuery,
@@ -937,19 +959,30 @@ const DatabaseNode = memo(function DatabaseNode({
       <div
         role="treeitem"
         aria-expanded={expanded}
+        aria-selected={selected}
+        data-selected={selected ? "true" : "false"}
         data-testid={`database-row-${database.name}`}
         onClick={(event) => {
           event.stopPropagation();
+          useConnectionStore.getState().selectConnection(connectionId);
+          useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
           onToggle(connectionId, database.name);
         }}
-        onContextMenu={(event) =>
-          onContextMenu(event, { kind: "database", connectionId, database: database.name, name: database.name })
-        }
+        onContextMenu={(event) => {
+          useConnectionStore.getState().selectConnection(connectionId);
+          useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
+          onContextMenu(event, { kind: "database", connectionId, database: database.name, name: database.name });
+        }}
         onDoubleClick={(event) => {
           event.stopPropagation();
+          useConnectionStore.getState().selectConnection(connectionId);
+          useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
           onToggle(connectionId, database.name);
         }}
-        className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
+        className={cn(
+          "mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised",
+          selected && "bg-accent/[0.07]",
+        )}
       >
         <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted">
           {loading ? <Loader2 size={12} className="animate-spin" /> : expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -982,11 +1015,15 @@ const DatabaseNode = memo(function DatabaseNode({
                   }}
                   onDoubleClick={(event) => {
                     event.stopPropagation();
+                    useConnectionStore.getState().selectConnection(connectionId);
+                    useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
                     onOpenTable(connectionId, database.name, table.name, "data");
                   }}
-                  onContextMenu={(event) =>
-                    onContextMenu(event, { kind: "table", connectionId, database: database.name, name: table.name })
-                  }
+                  onContextMenu={(event) => {
+                    useConnectionStore.getState().selectConnection(connectionId);
+                    useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
+                    onContextMenu(event, { kind: "table", connectionId, database: database.name, name: table.name });
+                  }}
                   className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
                 >
                   <span className="w-4 shrink-0" />
@@ -1009,11 +1046,15 @@ const DatabaseNode = memo(function DatabaseNode({
                   }}
                   onDoubleClick={(event) => {
                     event.stopPropagation();
+                    useConnectionStore.getState().selectConnection(connectionId);
+                    useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
                     onOpenView(connectionId, database.name, view.name);
                   }}
-                  onContextMenu={(event) =>
-                    onContextMenu(event, { kind: "view", connectionId, database: database.name, name: view.name })
-                  }
+                  onContextMenu={(event) => {
+                    useConnectionStore.getState().selectConnection(connectionId);
+                    useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
+                    onContextMenu(event, { kind: "view", connectionId, database: database.name, name: view.name });
+                  }}
                   className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
                 >
                   <span className="w-4 shrink-0" />
@@ -1028,10 +1069,21 @@ const DatabaseNode = memo(function DatabaseNode({
                   key={`${routine.kind}-${routine.name}`}
                   role="treeitem"
                   title={routine.comment ?? routine.name}
-                  onClick={(event) => event.stopPropagation()}
-                  onContextMenu={(event) =>
-                    onContextMenu(event, { kind: "routine", connectionId, database: database.name, name: routine.name })
-                  }
+                  onContextMenu={(event) => {
+                    useConnectionStore.getState().selectConnection(connectionId);
+                    useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
+                    onContextMenu(event, { kind: "routine", connectionId, database: database.name, name: routine.name });
+                  }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    useConnectionStore.getState().selectConnection(connectionId);
+                    useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
+                  }}
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    useConnectionStore.getState().selectConnection(connectionId);
+                    useConnectionStore.getState().setSelectedDatabase(connectionId, database.name);
+                  }}
                   className="mx-1 flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-ink hover:bg-raised"
                 >
                   <span className="w-4 shrink-0" />

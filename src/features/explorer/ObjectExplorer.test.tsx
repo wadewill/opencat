@@ -105,6 +105,7 @@ describe("ObjectExplorer", () => {
     fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
     fireEvent.click(screen.getByRole("menuitem", { name: /新建查询/ }));
     expect(useTabStore.getState().tabs[0]?.type).toBe("query");
+    expect(useTabStore.getState().tabs[0]?.database).toBe("opencat_demo");
   });
 
   it("supports keyboard roving, Escape close, and Enter activation in the context menu", async () => {
@@ -133,6 +134,81 @@ describe("ObjectExplorer", () => {
     expect(target.textContent).toContain("新建查询");
     fireEvent.keyDown(window, { key: "Enter" });
     expect(useTabStore.getState().tabs[0]?.type).toBe("query");
+  });
+
+  it("synchronizes the selected connection and database when interacting with database objects", async () => {
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.click(screen.getByLabelText("展开 本地开发 MySQL"));
+    const databaseRow = await screen.findByTestId("database-row-opencat_demo");
+
+    fireEvent.click(databaseRow);
+    expect(useConnectionStore.getState().selectedConnectionId).toBe("conn-local");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+    expect(databaseRow).toHaveAttribute("aria-selected", "true");
+    expect(databaseRow).toHaveAttribute("data-selected", "true");
+    expect(databaseRow).toHaveClass("bg-accent/[0.07]");
+
+    await screen.findByTestId("table-row-users");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+    fireEvent.doubleClick(screen.getByTestId("table-row-users"));
+    expect(useConnectionStore.getState().selectedConnectionId).toBe("conn-local");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+
+    fireEvent.contextMenu(screen.getByTestId("view-row-active_users"), { clientX: 80, clientY: 90 });
+    expect(useConnectionStore.getState().selectedConnectionId).toBe("conn-local");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+    fireEvent.pointerDown(document.body);
+
+    fireEvent.doubleClick(screen.getByTestId("table-row-users"));
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+
+    // Re-select another connection, then ensure a database right-click selects
+    // both the connection and its database again.
+    useConnectionStore.getState().selectConnection("conn-staging");
+    useConnectionStore.getState().setSelectedDatabase("conn-staging", "analytics");
+    fireEvent.contextMenu(databaseRow, { clientX: 80, clientY: 90 });
+    expect(useConnectionStore.getState().selectedConnectionId).toBe("conn-local");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+    fireEvent.pointerDown(document.body);
+    fireEvent.doubleClick(databaseRow);
+    expect(useConnectionStore.getState().selectedConnectionId).toBe("conn-local");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+  });
+
+  it("prefers the selected database when creating a query from the connection context menu", async () => {
+    useConnectionStore.getState().setSelectedDatabase("conn-local", "analytics");
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.contextMenu(screen.getByTestId("connection-row-conn-local"), { clientX: 80, clientY: 90 });
+    fireEvent.click(screen.getByRole("menuitem", { name: /新建查询/ }));
+    expect(useTabStore.getState().tabs[0]).toMatchObject({
+      type: "query",
+      connectionId: "conn-local",
+      database: "analytics",
+    });
+  });
+
+  it("selects table, view, and routine nodes on click, double-click, and context menu", async () => {
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.click(screen.getByLabelText("展开 本地开发 MySQL"));
+    await screen.findByTestId("database-row-opencat_demo");
+    fireEvent.click(screen.getByTestId("database-row-opencat_demo"));
+    await screen.findByTestId("table-row-users");
+
+    fireEvent.click(screen.getByTestId("table-row-users"));
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+    fireEvent.pointerDown(document.body);
+    fireEvent.click(screen.getByTestId("view-row-active_users"));
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+    fireEvent.pointerDown(document.body);
+
+    const routine = await screen.findByText("sp_refresh_user_stats");
+    fireEvent.click(routine);
+    expect(useConnectionStore.getState().selectedConnectionId).toBe("conn-local");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
+    fireEvent.pointerDown(document.body);
+    fireEvent.contextMenu(routine, { clientX: 80, clientY: 90 });
+    expect(useConnectionStore.getState().selectedConnectionId).toBe("conn-local");
+    expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBe("opencat_demo");
   });
 });
 

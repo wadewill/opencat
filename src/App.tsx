@@ -8,7 +8,6 @@ import { AppToolbar } from "./components/Layout/AppToolbar";
 import { TabStrip } from "./components/Layout/TabStrip";
 import { Button } from "./components/ui/Button";
 import { ConfirmDialog } from "./components/ui/ConfirmDialog";
-import { Toasts } from "./components/ui/Toasts";
 import { ConnectionModal, type ConnectionModalMode } from "./features/connections/ConnectionModal";
 import { ObjectExplorer } from "./features/explorer/ObjectExplorer";
 import { QueryView } from "./features/query/QueryView";
@@ -172,14 +171,19 @@ export function App() {
   }, [setLogDrawerHeight, setSidebarWidth]);
 
   const handleNewQuery = useCallback((): void => {
-    const selectedId = useConnectionStore.getState().selectedConnectionId ?? connections[0]?.id ?? "";
+    const activeTab = useTabStore.getState().tabs.find((tab) => tab.id === useTabStore.getState().activeTabId);
+    const selectedId =
+      useConnectionStore.getState().selectedConnectionId ?? activeTab?.connectionId ?? connections[0]?.id ?? "";
     if (!selectedId) {
       setConnectionModal({ open: true, mode: "create", connection: null });
       useAppStore.getState().pushToast({ kind: "info", title: "先创建一个数据库连接" });
       return;
     }
     const connection = connections.find((item) => item.id === selectedId);
-    const database = useConnectionStore.getState().selectedDatabase[selectedId] ?? connection?.database ?? null;
+    const selectedDatabase = useConnectionStore.getState().selectedDatabase[selectedId];
+    const candidateDatabase =
+      selectedDatabase ?? (activeTab?.connectionId === selectedId ? activeTab.database : null) ?? connection?.database ?? null;
+    const database = candidateDatabase || null;
     openQuery({ connectionId: selectedId, database });
   }, [connections, openQuery]);
 
@@ -279,7 +283,7 @@ export function App() {
         </div>
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          <TabStrip />
+          <TabStrip onNewQuery={handleNewQuery} />
 
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             {bootstrapping ? (
@@ -362,7 +366,6 @@ export function App() {
         }}
       />
 
-      <Toasts />
     </div>
   );
 }

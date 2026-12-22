@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "./App";
@@ -74,5 +74,79 @@ describe("OpenCat shell", () => {
     await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(2));
     useTabStore.getState().setActiveTab(firstId);
     await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(2));
+  });
+
+  it("creates queries from the tab-strip plus button using the selected connection and selected database", async () => {
+    render(<App />);
+    expect(await screen.findByText("本地开发 MySQL", {}, { timeout: 2000 })).toBeInTheDocument();
+    act(() => {
+      useConnectionStore.getState().selectConnection("conn-staging");
+      useConnectionStore.getState().setSelectedDatabase("conn-staging", "analytics");
+    });
+    const initialId = useTabStore.getState().openQuery({
+      connectionId: "conn-local",
+      database: "opencat_demo",
+      title: "已有查询",
+    });
+    await screen.findByTestId(`tab-${initialId}`);
+
+    fireEvent.click(screen.getByTestId("tab-strip-new-query"));
+    await waitFor(() => expect(useTabStore.getState().tabs).toHaveLength(2));
+    expect(useTabStore.getState().tabs[1]).toMatchObject({
+      type: "query",
+      connectionId: "conn-staging",
+      database: "analytics",
+    });
+  });
+
+  it("uses the active tab connection/database when no selected connection is set and never passes an empty database string", async () => {
+    render(<App />);
+    expect(await screen.findByText("本地开发 MySQL", {}, { timeout: 2000 })).toBeInTheDocument();
+    act(() => {
+      useConnectionStore.getState().selectConnection(null);
+      useConnectionStore.getState().setSelectedDatabase("conn-local", null);
+      const tabId = useTabStore.getState().openQuery({
+        connectionId: "conn-local",
+        database: "analytics",
+        title: "当前查询",
+      });
+      useConnectionStore.getState().setSelectedDatabase("conn-local", null);
+      useTabStore.setState({ activeTabId: tabId });
+    });
+
+    fireEvent.keyDown(window, { key: "t", metaKey: true });
+    await waitFor(() => expect(useTabStore.getState().tabs).toHaveLength(2));
+    const created = useTabStore.getState().tabs[1];
+    expect(created).toMatchObject({ type: "query", connectionId: "conn-local", database: "analytics" });
+
+    act(() => {
+      useConnectionStore.getState().setSelectedDatabase("conn-local", null);
+      useConnectionStore.getState().selectConnection("conn-local");
+      const emptyTabId = useTabStore.getState().openQuery({
+        connectionId: "conn-local",
+        database: null,
+        title: "空数据库查询",
+      });
+      useTabStore.setState({ activeTabId: emptyTabId });
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: /新建查询/ })[0]!);
+    await waitFor(() => expect(useTabStore.getState().tabs).toHaveLength(4));
+    expect(useTabStore.getState().tabs[3]?.database).toBe("opencat_demo");
+  });
+
+  it("does not render floating toast overlays while preserving toast state and actions", async () => {
+    render(<App />);
+    expect(await screen.findByText("本地开发 MySQL", {}, { timeout: 2000 })).toBeInTheDocument();
+    act(() => {
+      useAppStore.getState().pushToast({ kind: "success", title: "不应显示" });
+    });
+    expect(useAppStore.getState().toasts).toHaveLength(1);
+    expect(screen.queryByText("不应显示")).not.toBeInTheDocument();
+    const toastId = useAppStore.getState().toasts[0]?.id;
+    expect(toastId).toBeTruthy();
+    act(() => {
+      if (toastId) useAppStore.getState().dismissToast(toastId);
+    });
+    expect(useAppStore.getState().toasts).toHaveLength(0);
   });
 });

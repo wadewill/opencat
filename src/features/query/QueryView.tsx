@@ -379,7 +379,10 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   const canExport = Boolean(exportResult && exportResult.columns.length > 0);
 
   const selectDatabase = (database: string): void => {
-    updateTab<QueryTab>(tab.id, { database });
+    const nextDb = database || null;
+    updateTab<QueryTab>(tab.id, { database: nextDb });
+    useConnectionStore.getState().selectConnection(tab.connectionId);
+    useConnectionStore.getState().setSelectedDatabase(tab.connectionId, nextDb);
   };
 
   return (
@@ -395,6 +398,9 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
               className="h-7 appearance-none rounded-md border border-line bg-app pl-6 pr-6 font-mono text-[11px] text-ink outline-none focus:border-accent"
             >
               <option value="">(无默认数据库)</option>
+              {tab.database && !databaseList.some((database) => database.name === tab.database) ? (
+                <option value={tab.database}>{tab.database}</option>
+              ) : null}
               {databaseList.map((database) => (
                 <option key={database.name} value={database.name}>{database.name}</option>
               ))}
@@ -434,6 +440,7 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
               onChange={(value) => updateTab<QueryTab>(tab.id, { sqlText: value, dirty: true })}
               onRunSelection={handleRunSelection}
               onRunAll={runAll}
+              onFormat={() => void handleFormat()}
               connectionId={tab.connectionId}
               database={tab.database}
               readOnly={Boolean(connection?.readOnly)}

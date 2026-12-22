@@ -1,14 +1,15 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { MySQL, sql, type SQLNamespace } from "@codemirror/lang-sql";
 import { bracketMatching, defaultHighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorSelection, EditorState } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 import { ipc } from "../../api/client";
 import { isReadOnlySql } from "../../lib/sql";
+import { cn } from "../../lib/utils";
 import { useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 
@@ -22,10 +23,29 @@ interface SqlEditorProps {
   onChange: (value: string) => void;
   onRunSelection: (selection: string | null) => void;
   onRunAll: () => void;
+  onFormat?: () => void;
   connectionId: string;
   database: string | null;
   readOnly?: boolean;
   active?: boolean;
+}
+
+const MENU_WIDTH = 236;
+const MENU_HEIGHT_ESTIMATE = 350;
+
+interface ContextMenuItem {
+  id: string;
+  label: string;
+  shortcut?: string;
+  disabled?: boolean;
+  dividerBefore?: boolean;
+  action: () => void;
+}
+
+interface EditorContextMenuState {
+  x: number;
+  y: number;
+  items: ContextMenuItem[];
 }
 
 const lightTheme = EditorView.theme(
@@ -69,16 +89,17 @@ const lightTheme = EditorView.theme(
 );
 
 export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function SqlEditor(
-  { value, onChange, onRunSelection, onRunAll, connectionId, database, readOnly = false, active = true },
+  { value, onChange, onRunSelection, onRunAll, onFormat, connectionId, database, readOnly = false, active = true },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const syncingRef = useRef(false);
   const languageCompartment = useRef(new Compartment());
   const themeCompartment = useRef(new Compartment());
-  const callbacksRef = useRef({ onChange, onRunSelection, onRunAll });
-  callbacksRef.current = { onChange, onRunSelection, onRunAll };
+  const callbacksRef = useRef({ onChange, onRunSelection, onRunAll, onFormat });
+  callbacksRef.current = { onChange, onRunSelection, onRunAll, onFormat };
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
 
@@ -87,8 +108,285 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   // re-rendered every open editor whenever any schema list changed.
   const cache = useConnectionStore((state) => state.caches[connectionId]);
   const [columnsByTable, setColumnsByTable] = useState<Record<string, string[]>>({});
+  const [contextMenu, setContextMenu] = useState<EditorContextMenuState | null>(null);
   /** Tables whose columns were already requested, so the effect cannot loop. */
   const requestedColumnsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    setContextMenu((current) => (current ? null : current));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionId, value]);
+
+  const focusEditor = useCallback((): void => {
+    viewRef.current?.focus();
+  }, []);
+
+  const reportClipboardIssue = useCallback((action: string): void => {
+    useAppStore.getState().pushToast({
+      kind: "warning",
+      title: `无法${action}`,
+      message: "当前环境不支持剪贴板访问或未授予权限。",
+    });
+  }, []);
+
+  const cutSelection = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    if (from === to) return;
+    const text = view.state.sliceDoc(from, to);
+    if (!navigator.clipboard?.writeText) {
+      reportClipboardIssue("剪切");
+      return;
+    }
+    void Promise.resolve()
+      .then(() => navigator.clipboard.writeText(text))
+      .then(() => {
+        const current = viewRef.current;
+        if (!current) return;
+        if (to > current.state.doc.length || current.state.sliceDoc(from, to) !== text) return;
+        current.dispatch({
+          changes: { from, to, insert: "" },
+          selection: EditorSelection.cursor(from),
+        });
+        current.focus();
+      })
+      .catch(() => reportClipboardIssue("剪切"));
+  }, [reportClipboardIssue]);
+
+  const copySelection = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    if (from === to) return;
+    if (!navigator.clipboard?.writeText) {
+      reportClipboardIssue("复制");
+      return;
+    }
+    void Promise.resolve()
+      .then(() => navigator.clipboard.writeText(view.state.sliceDoc(from, to)))
+      .then(() => viewRef.current?.focus())
+      .catch(() => reportClipboardIssue("复制"));
+  }, [reportClipboardIssue]);
+
+  const pasteAtSelection = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    if (!navigator.clipboard?.readText) {
+      reportClipboardIssue("粘贴");
+      return;
+    }
+    void Promise.resolve()
+      .then(() => navigator.clipboard.readText())
+      .then((text) => {
+        const current = viewRef.current;
+        if (!current) return;
+        const { from, to } = current.state.selection.main;
+        current.dispatch({
+          changes: { from, to, insert: text },
+          selection: EditorSelection.cursor(from + text.length),
+        });
+        current.focus();
+      })
+      .catch(() => reportClipboardIssue("粘贴"));
+  }, [reportClipboardIssue]);
+
+  const selectAll = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      selection: EditorSelection.single(0, view.state.doc.length),
+    });
+    view.focus();
+  }, []);
+
+  const undoEdit = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    undo(view);
+    view.focus();
+  }, []);
+
+  const redoEdit = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    redo(view);
+    view.focus();
+  }, []);
+
+  const clearDocument = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view || view.state.doc.length === 0) return;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "" },
+      selection: EditorSelection.cursor(0),
+    });
+    view.focus();
+  }, []);
+
+  const runSelectionFromMenu = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    const selected = from === to ? null : view.state.sliceDoc(from, to);
+    const statement = selected ?? view.state.doc.toString();
+    if (readOnlyRef.current && !isReadOnlySql(statement)) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读配置不允许执行写操作，但仍可浏览查询结果。" });
+      view.focus();
+      return;
+    }
+    callbacksRef.current.onRunSelection(selected);
+    view.focus();
+  }, []);
+
+  const runAllFromMenu = useCallback((): void => {
+    const view = viewRef.current;
+    if (!view) return;
+    if (readOnlyRef.current && !isReadOnlySql(view.state.doc.toString())) {
+      useAppStore.getState().pushToast({ kind: "warning", title: "只读连接", message: "只读配置不允许执行写操作，但仍可浏览查询结果。" });
+      view.focus();
+      return;
+    }
+    callbacksRef.current.onRunAll();
+    view.focus();
+  }, []);
+
+  const openContextMenu = useCallback(
+    (event: React.MouseEvent | MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const view = viewRef.current;
+      if (!view) return;
+      const hasText = view.state.doc.length > 0;
+      const hasNonWhitespace = view.state.doc.toString().trim().length > 0;
+      const hasSelection = !view.state.selection.main.empty;
+      const items: ContextMenuItem[] = [
+        {
+          id: "run-selection",
+          label: "运行选中 (Run Selection)",
+          shortcut: "⌘/Ctrl+Enter",
+          disabled: !hasSelection,
+          action: runSelectionFromMenu,
+        },
+        {
+          id: "run-all",
+          label: "运行全部 (Run All)",
+          shortcut: "⌘/Ctrl+Shift+Enter",
+          disabled: !hasNonWhitespace,
+          action: runAllFromMenu,
+        },
+        {
+          id: "format",
+          label: "格式化 SQL (Format SQL)",
+          disabled: !hasNonWhitespace || !callbacksRef.current.onFormat,
+          action: () => {
+            callbacksRef.current.onFormat?.();
+            viewRef.current?.focus();
+          },
+        },
+        {
+          id: "cut",
+          label: "剪切 (Cut)",
+          shortcut: "⌘/Ctrl+X",
+          disabled: !hasSelection,
+          dividerBefore: true,
+          action: cutSelection,
+        },
+        {
+          id: "copy",
+          label: "复制 (Copy)",
+          shortcut: "⌘/Ctrl+C",
+          disabled: !hasSelection,
+          action: copySelection,
+        },
+        { id: "paste", label: "粘贴 (Paste)", shortcut: "⌘/Ctrl+V", action: pasteAtSelection },
+        { id: "select-all", label: "全选 (Select All)", shortcut: "⌘/Ctrl+A", disabled: !hasText, action: selectAll },
+        {
+          id: "undo",
+          label: "撤销 (Undo)",
+          shortcut: "⌘/Ctrl+Z",
+          disabled: undoDepth(view.state) === 0,
+          dividerBefore: true,
+          action: undoEdit,
+        },
+        {
+          id: "redo",
+          label: "重做 (Redo)",
+          shortcut: "⌘/Ctrl+Shift+Z",
+          disabled: redoDepth(view.state) === 0,
+          action: redoEdit,
+        },
+        { id: "clear", label: "清空 (Clear)", disabled: !hasText, action: clearDocument },
+      ];
+      const x = Math.max(8, Math.min(event.clientX, window.innerWidth - MENU_WIDTH - 8));
+      const y = Math.max(8, Math.min(event.clientY, window.innerHeight - MENU_HEIGHT_ESTIMATE));
+      setContextMenu({ x, y, items });
+    },
+    [clearDocument, copySelection, cutSelection, pasteAtSelection, redoEdit, runAllFromMenu, runSelectionFromMenu, selectAll, undoEdit],
+  );
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const frame = window.requestAnimationFrame(() => {
+      const menu = menuRef.current;
+      if (!menu) return;
+      const rect = menu.getBoundingClientRect();
+      setContextMenu((current) => {
+        if (!current) return null;
+        const x = Math.max(8, Math.min(current.x, window.innerWidth - rect.width - 8));
+        const y = Math.max(8, Math.min(current.y, window.innerHeight - rect.height - 8));
+        return x === current.x && y === current.y ? current : { ...current, x, y };
+      });
+      menu.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')?.focus();
+    });
+    const close = (): void => setContextMenu(null);
+    const closeOnPointer = (event: PointerEvent): void => {
+      const target = event.target;
+      if (target instanceof Node && menuRef.current?.contains(target)) return;
+      close();
+    };
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close();
+        focusEditor();
+        return;
+      }
+      const menu = menuRef.current;
+      if (!menu) return;
+      if (event.key === "Enter" || event.key === " ") {
+        const active = document.activeElement as HTMLButtonElement | null;
+        if (active?.getAttribute("role") === "menuitem" && !active.disabled) {
+          event.preventDefault();
+          active.click();
+        }
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'));
+      if (items.length === 0) return;
+      event.preventDefault();
+      const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIndex = activeIndex;
+      if (event.key === "ArrowDown") nextIndex = (activeIndex + 1 + items.length) % items.length;
+      else if (event.key === "ArrowUp") nextIndex = (activeIndex - 1 + items.length) % items.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else nextIndex = items.length - 1;
+      items[nextIndex]?.focus();
+    };
+    window.addEventListener("pointerdown", closeOnPointer);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("pointerdown", closeOnPointer);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu, focusEditor]);
 
   useImperativeHandle(ref, () => ({
     getSelection: () => {
@@ -211,6 +509,12 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
           syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
           EditorView.lineWrapping,
           EditorView.contentAttributes.of({ "aria-label": "SQL 查询编辑器", spellcheck: "false" }),
+          EditorView.domEventHandlers({
+            contextmenu: (_event, _view) => {
+              openContextMenu(_event);
+              return true;
+            },
+          }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !syncingRef.current) {
               callbacksRef.current.onChange(update.state.doc.toString());
@@ -252,7 +556,54 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
     }
   }, [value]);
 
-  return <div ref={hostRef} data-testid="sql-editor" className="h-full min-h-0 min-w-0 overflow-hidden [&_.cm-editor]:h-full [&_.cm-scroller]:overflow-auto" />;
+  return (
+    <div className="relative h-full min-h-0 min-w-0 overflow-hidden">
+      <div
+        ref={hostRef}
+        data-testid="sql-editor"
+        onContextMenu={(event) => {
+          if (!event.defaultPrevented) openContextMenu(event);
+        }}
+        className="h-full min-h-0 min-w-0 overflow-hidden [&_.cm-editor]:h-full [&_.cm-scroller]:overflow-auto"
+      />
+      {contextMenu ? (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label="SQL 编辑器菜单"
+          data-testid="sql-editor-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y, width: MENU_WIDTH }}
+          className="fixed z-[130] rounded-lg border border-line bg-surface p-1 text-ink shadow-2xl"
+          onPointerDown={(event) => event.stopPropagation()}
+          onContextMenu={(event) => event.preventDefault()}
+        >
+          {contextMenu.items.map((item) => (
+            <div key={item.id}>
+              {item.dividerBefore ? <div className="my-1 border-t border-line" /> : null}
+              <button
+                type="button"
+                role="menuitem"
+                aria-label={item.label}
+                disabled={item.disabled}
+                onClick={() => {
+                  if (item.disabled) return;
+                  setContextMenu(null);
+                  item.action();
+                }}
+                className={cn(
+                  "flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-35",
+                  "text-ink hover:bg-raised",
+                )}
+              >
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                {item.shortcut ? <span className="shrink-0 font-mono text-[9px] text-muted">{item.shortcut}</span> : null}
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
 });
 
 export default SqlEditor;
