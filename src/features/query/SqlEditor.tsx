@@ -7,7 +7,12 @@ import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 
-import { ipc } from "../../api/client";
+import {
+  AUTOCOMPLETE_CONCURRENCY,
+  AUTOCOMPLETE_PREWARM_LIMIT,
+  getCachedTableColumns,
+  loadTableColumns,
+} from "../../lib/autocompleteCache";
 import { isReadOnlySql } from "../../lib/sql";
 import { cn } from "../../lib/utils";
 import { useAppStore } from "../../stores/useAppStore";
@@ -109,14 +114,21 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   const cache = useConnectionStore((state) => state.caches[connectionId]);
   const [columnsByTable, setColumnsByTable] = useState<Record<string, string[]>>({});
   const [contextMenu, setContextMenu] = useState<EditorContextMenuState | null>(null);
-  /** Tables whose columns were already requested, so the effect cannot loop. */
+  /** Tables whose columns were already requested in this editor instance. */
   const requestedColumnsRef = useRef<Set<string>>(new Set());
+  const valueRef = useRef(value);
+  valueRef.current = value;
 
   useEffect(() => {
     if (!contextMenu) return;
     setContextMenu((current) => (current ? null : current));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connectionId, value]);
+
+  useEffect(() => {
+    requestedColumnsRef.current.clear();
+    setColumnsByTable({});
+  }, [connectionId, database]);
 
   const focusEditor = useCallback((): void => {
     viewRef.current?.focus();
@@ -401,64 +413,132 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
   const schema = useMemo<SQLNamespace>(() => {
     const namespace: Record<string, Record<string, string[]>> = {};
     if (!cache) return {};
-    const databases = cache.databases?.map((item) => item.name) ?? Object.keys(cache.tables);
+    // Only populate completion hints for the selected database. Listing every
+    // database in this connection made CodeMirror consider hundreds of tables
+    // we will never query.
+    const databases = database ? [database] : [];
     for (const db of databases) {
       const tableMap: Record<string, string[]> = {};
       for (const table of cache.tables[db] ?? []) {
-        tableMap[table.name] = columnsByTable[`${db}.${table.name}`] ?? [];
+        const cached = getCachedTableColumns(connectionId, db, table.name);
+        const local = columnsByTable[`${db}.${table.name}`];
+        tableMap[table.name] = cached ?? local ?? [];
       }
       namespace[db] = tableMap;
     }
     return namespace;
-  }, [cache, columnsByTable]);
+  }, [cache, columnsByTable, connectionId, database]);
 
   useEffect(() => {
-    if (!active || !cache) return;
+    if (!active) return;
+    if (!cache || !database) {
+      requestedColumnsRef.current.clear();
+      setColumnsByTable({});
+      return;
+    }
+    const tables = cache.tables[database] ?? [];
+    if (tables.length === 0) return;
     let cancelled = false;
-    const targetSchemas = database ? [database] : (cache.databases?.map((item) => item.name) ?? Object.keys(cache.tables));
+    const isCancelled = (): boolean => cancelled;
+    const sqlForHints = valueRef.current.toLowerCase();
+    const mentioned = tables
+      .map((table) => table.name)
+      .filter((tableName) => sqlForHints.includes(tableName.toLowerCase()))
+      .slice(0, AUTOCOMPLETE_PREWARM_LIMIT);
+    const pendingKeys = new Set<string>();
     const pending: Array<{ schema: string; table: string }> = [];
-    for (const db of targetSchemas) {
-      for (const table of cache.tables[db] ?? []) {
-        const key = `${db}.${table.name}`;
-        if (requestedColumnsRef.current.has(key)) continue;
+    const enqueue = (tableName: string): void => {
+      const key = `${database}.${tableName}`;
+      if (pendingKeys.has(key)) return;
+      if (requestedColumnsRef.current.has(key)) return;
+      if (getCachedTableColumns(connectionId, database, tableName)) {
         requestedColumnsRef.current.add(key);
-        pending.push({ schema: db, table: table.name });
+        return;
+      }
+      pendingKeys.add(key);
+      requestedColumnsRef.current.add(key);
+      pending.push({ schema: database, table: tableName });
+    };
+
+    // Explicitly mentioned tables take priority, even if they are beyond the
+    // prewarm window. Prewarm remains a small bounded batch for a huge schema.
+    for (const tableName of mentioned) enqueue(tableName);
+    if (mentioned.length < AUTOCOMPLETE_PREWARM_LIMIT) {
+      for (const table of tables) {
+        if (pending.length >= AUTOCOMPLETE_PREWARM_LIMIT) break;
+        enqueue(table.name);
       }
     }
     if (pending.length === 0) return;
-    // Bounded concurrency: opening a schema with hundreds of tables used to fire
-    // hundreds of `get_table_structure` calls at once (each of which issues
-    // several INFORMATION_SCHEMA queries), stalling the backend for other tabs.
+
     const queue = [...pending];
-    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-      const results: Array<{ key: string; columns: string[] }> = [];
-      while (queue.length > 0) {
+    const workers = Array.from({ length: Math.min(AUTOCOMPLETE_CONCURRENCY, queue.length) }, async () => {
+      while (!cancelled) {
         const next = queue.shift();
         if (!next) break;
-        try {
-          const structure = await ipc.getTableStructure({ connectionId, schema: next.schema, table: next.table });
-          results.push({ key: `${next.schema}.${next.table}`, columns: structure.columns.map((column) => column.name) });
-        } catch {
-          // Column hints are optional; a failed lookup just means no completion
-          // for that table.
-        }
+        const columns = await loadTableColumns(connectionId, next.schema, next.table, isCancelled);
+        if (!columns || cancelled) continue;
+        const localKey = `${next.schema}.${next.table}`;
+        setColumnsByTable((previous) => (
+          previous[localKey] === columns ? previous : { ...previous, [localKey]: columns }
+        ));
       }
-      return results;
     });
-    void Promise.all(workers).then((batches) => {
-      if (cancelled) return;
-      setColumnsByTable((previous) => {
-        const next = { ...previous };
-        for (const batch of batches) {
-          for (const entry of batch) next[entry.key] = entry.columns;
-        }
-        return next;
-      });
-    });
+
+    void Promise.all(workers);
     return () => {
       cancelled = true;
     };
   }, [active, cache, connectionId, database]);
+
+
+  // When the user later types a table outside the initial 20-table prewarm
+  // window, fetch just that table after a short debounce. This keeps typing
+  // from creating one request per keystroke while still prioritizing the SQL
+  // the user is actually writing.
+  const pendingMentionKey = !active || !cache || !database
+    ? ""
+    : (cache.tables[database] ?? [])
+        .map((table) => table.name)
+        .filter((tableName) => value.toLowerCase().includes(tableName.toLowerCase()))
+        .filter((tableName) => !getCachedTableColumns(connectionId, database, tableName))
+        .slice(0, AUTOCOMPLETE_PREWARM_LIMIT)
+        .join("\u0000");
+
+  useEffect(() => {
+    if (!active || !cache || !database || !pendingMentionKey) return;
+    const tables = cache.tables[database] ?? [];
+    const mentioned = tables
+      .map((table) => table.name)
+      .filter((tableName) => value.toLowerCase().includes(tableName.toLowerCase()))
+      .filter((tableName) => !getCachedTableColumns(connectionId, database, tableName))
+      .slice(0, AUTOCOMPLETE_PREWARM_LIMIT);
+    if (mentioned.length === 0) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const queue = [...mentioned];
+      const workers = Array.from({ length: Math.min(AUTOCOMPLETE_CONCURRENCY, queue.length) }, async () => {
+        while (!cancelled) {
+          const tableName = queue.shift();
+          if (!tableName) break;
+          const columns = await loadTableColumns(connectionId, database, tableName, () => cancelled);
+          if (!columns || cancelled) continue;
+          const localKey = `${database}.${tableName}`;
+          setColumnsByTable((previous) => (
+            previous[localKey] === columns ? previous : { ...previous, [localKey]: columns }
+          ));
+        }
+      });
+      void Promise.all(workers);
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // `pendingMentionKey` changes only when a newly mentioned table enters the
+    // bounded set, so ordinary typing does not restart the debounce.
+  }, [active, cache, connectionId, database, pendingMentionKey]);
 
   useEffect(() => {
     if (!hostRef.current) return;

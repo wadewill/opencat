@@ -14,6 +14,7 @@ import { QueryView } from "./features/query/QueryView";
 import { TableDataView } from "./features/table-data/TableDataView";
 import { CreateTableModal } from "./features/table-structure/CreateTableModal";
 import { TableStructureView } from "./features/table-structure/TableStructureView";
+import { scheduleMetadataRequest } from "./lib/storeScheduling";
 import { reportIpcError, syncInitialTheme, useAppStore } from "./stores/useAppStore";
 import { useConnectionStore } from "./stores/useConnectionStore";
 import { useTabStore, type QueryTab } from "./stores/useTabStore";
@@ -21,6 +22,10 @@ import type { ConnectionStatus } from "./types/ipc";
 
 const MemoTableDataView = memo(TableDataView);
 const MemoTableStructureView = memo(TableStructureView);
+
+/** Keep DOM/CodeMirror instances for the active tab plus four recent tabs. */
+const MAX_MOUNTED_TABS = 5;
+const MAX_HIDDEN_MOUNTED_TABS = MAX_MOUNTED_TABS - 1;
 
 export function App() {
   const sidebarWidth = useAppStore((state) => state.sidebarWidth);
@@ -61,16 +66,45 @@ export function App() {
   const resizingSidebar = useRef(false);
   const resizingLog = useRef(false);
   const refreshAllSerial = useRef(0);
+  const refreshAllInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
   const [mountedTabIds, setMountedTabIds] = useState<Set<string>>(() => new Set(activeTabId ? [activeTabId] : []));
+  const mountedLruRef = useRef<string[]>(activeTabId ? [activeTabId] : []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshAllSerial.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    const openIds = new Set(tabs.map((tab) => tab.id));
+    const ordered = mountedLruRef.current.filter((id) => openIds.has(id));
+    if (activeTabId && openIds.has(activeTabId)) {
+      const activeIndex = ordered.indexOf(activeTabId);
+      if (activeIndex >= 0) ordered.splice(activeIndex, 1);
+      ordered.push(activeTabId);
+    }
+
+    // Limit retained hidden panes to the most recently activated tabs. Older
+    // tabs are unmounted and remount on demand, releasing their DOM and
+    // CodeMirror instances while preserving store state.
+    const retained = new Set<string>();
+    if (activeTabId && openIds.has(activeTabId)) retained.add(activeTabId);
+    let hiddenCount = 0;
+    for (let index = ordered.length - 1; index >= 0; index -= 1) {
+      const id = ordered[index];
+      if (!id || id === activeTabId) continue;
+      if (hiddenCount >= MAX_HIDDEN_MOUNTED_TABS) break;
+      retained.add(id);
+      hiddenCount += 1;
+    }
+    mountedLruRef.current = ordered.filter((id) => retained.has(id));
     setMountedTabIds((previous) => {
-      const next = new Set<string>();
-      for (const tab of tabs) {
-        if (previous.has(tab.id) || tab.id === activeTabId) next.add(tab.id);
-      }
-      if (next.size === previous.size && Array.from(next).every((id) => previous.has(id))) return previous;
-      return next;
+      if (retained.size === previous.size && Array.from(retained).every((id) => previous.has(id))) return previous;
+      return retained;
     });
   }, [activeTabId, tabs]);
 
@@ -81,6 +115,7 @@ export function App() {
   const loadConnections = useCallback(async (): Promise<void> => {
     try {
       const list = await ipc.listConnections();
+      if (!mountedRef.current) return;
       setConnections(list);
       // Bounded concurrency: every profile was probed in parallel, which meant a
       // handful of saved connections produced a burst of IPC calls before the
@@ -92,13 +127,17 @@ export function App() {
           const connection = queue.shift();
           if (!connection) break;
           try {
-            statusPairs.push([connection.id, await ipc.getConnectionStatus({ connectionId: connection.id })] as const);
+            const status = await ipc.getConnectionStatus({ connectionId: connection.id });
+            if (!mountedRef.current) return;
+            statusPairs.push([connection.id, status] as const);
           } catch {
+            if (!mountedRef.current) return;
             statusPairs.push([connection.id, "disconnected"] as const);
           }
         }
       });
       await Promise.all(workers);
+      if (!mountedRef.current) return;
       for (const [id, status] of statusPairs) setStatus(id, status);
       const initial = list.find((item) => statusPairs.find(([id]) => id === item.id)?.[1] === "connected") ?? list[0];
       if (initial) selectConnection(initial.id);
@@ -106,9 +145,9 @@ export function App() {
         selectConnection(list[0].id);
       }
     } catch (error: unknown) {
-      reportIpcError(error, "加载连接列表失败");
+      if (mountedRef.current) reportIpcError(error, "加载连接列表失败");
     } finally {
-      setBootstrapping(false);
+      if (mountedRef.current) setBootstrapping(false);
     }
   }, [selectConnection, setConnections, setStatus]);
 
@@ -123,18 +162,29 @@ export function App() {
     const connectedIds = connections
       .filter((connection) => statuses[connection.id] === "connected")
       .map((connection) => connection.id);
-    for (const connectionId of connectedIds) {
-      const cached = useConnectionStore.getState().caches[connectionId]?.databases;
-      if (cached) continue;
-      void ipc
-        .listDatabases({ connectionId })
-        .then((databases) => {
-          useConnectionStore.getState().setDatabases(connectionId, databases);
-        })
-        .catch((error: unknown) => {
-          reportIpcError(error, "加载数据库列表失败");
-        });
-    }
+    const missing = connectedIds.filter((connectionId) => !useConnectionStore.getState().caches[connectionId]?.databases);
+    if (missing.length === 0) return;
+    const queue = [...missing];
+    let cancelled = false;
+    const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+      while (!cancelled) {
+        const connectionId = queue.shift();
+        if (!connectionId) break;
+        try {
+          const databases = await scheduleMetadataRequest(() => ipc.listDatabases({ connectionId }));
+          if (cancelled) return;
+          if ((useConnectionStore.getState().statuses[connectionId] ?? "disconnected") === "connected") {
+            useConnectionStore.getState().setDatabases(connectionId, databases);
+          }
+        } catch (error: unknown) {
+          if (!cancelled) reportIpcError(error, "加载数据库列表失败");
+        }
+      }
+    });
+    void Promise.all(workers);
+    return () => {
+      cancelled = true;
+    };
   }, [connections, statuses]);
 
   useEffect(() => {
@@ -211,35 +261,45 @@ export function App() {
   }, [handleNewQuery, requestCloseTab, toggleLogDrawer]);
 
   const handleRefreshAll = useCallback(async (): Promise<void> => {
+    if (refreshAllInFlightRef.current) return;
+    refreshAllInFlightRef.current = true;
     const serial = ++refreshAllSerial.current;
     setRefreshing(true);
     try {
       const list = await ipc.listConnections();
-      if (serial !== refreshAllSerial.current) return;
+      if (serial !== refreshAllSerial.current || !mountedRef.current) return;
       setConnections(list);
-      const snapshot = list.map((connection) => ({
-        id: connection.id,
-        connected: (useConnectionStore.getState().statuses[connection.id] ?? "disconnected") === "connected",
-      }));
-      await Promise.all(
-        snapshot.map(async (connection) => {
-          if (!connection.connected) return;
+      const connectedIds = list
+        .filter((connection) => (useConnectionStore.getState().statuses[connection.id] ?? "disconnected") === "connected")
+        .map((connection) => connection.id);
+      const queue = [...connectedIds];
+      // Bounded shared queue: refresh all never launches N simultaneous
+      // list_databases queries against every connection.
+      const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const connectionId = queue.shift();
+          if (!connectionId) break;
           try {
-            const databases = await ipc.listDatabases({ connectionId: connection.id });
-            if (serial !== refreshAllSerial.current) return;
-            if ((useConnectionStore.getState().statuses[connection.id] ?? "disconnected") === "connected") {
-              useConnectionStore.getState().setDatabases(connection.id, databases);
+            const databases = await scheduleMetadataRequest(() => ipc.listDatabases({ connectionId }));
+            if (serial !== refreshAllSerial.current || !mountedRef.current) return;
+            if ((useConnectionStore.getState().statuses[connectionId] ?? "disconnected") === "connected") {
+              useConnectionStore.getState().setDatabases(connectionId, databases);
             }
           } catch (error: unknown) {
-            if (serial === refreshAllSerial.current) reportIpcError(error, "刷新连接失败");
+            if (serial === refreshAllSerial.current && mountedRef.current) {
+              reportIpcError(error, "刷新连接失败");
+            }
           }
-        }),
-      );
+        }
+      });
+      await Promise.all(workers);
+      if (serial !== refreshAllSerial.current || !mountedRef.current) return;
       useAppStore.getState().pushToast({ kind: "success", title: "已刷新连接与数据库列表" });
     } catch (error: unknown) {
-      if (serial === refreshAllSerial.current) reportIpcError(error, "刷新失败");
+      if (serial === refreshAllSerial.current && mountedRef.current) reportIpcError(error, "刷新失败");
     } finally {
-      if (serial === refreshAllSerial.current) setRefreshing(false);
+      refreshAllInFlightRef.current = false;
+      if (serial === refreshAllSerial.current && mountedRef.current) setRefreshing(false);
     }
   }, [setConnections]);
 

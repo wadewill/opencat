@@ -40,6 +40,7 @@ interface QueryViewProps {
 function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   const updateTab = useTabStore((state) => state.updateTab);
   const nextQueryId = useTabStore((state) => state.nextQueryId);
+  const clearTabResults = useTabStore((state) => state.clearTabResults);
   // Narrow selectors: subscribing to the whole `caches` map re-rendered every
   // open query tab whenever any connection's schema cache changed.
   const databases = useConnectionStore((state) => state.caches[tab.connectionId]?.databases);
@@ -74,7 +75,24 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
     return () => {
       executionSerialRef.current += 1;
       runningRef.current = false;
+      const latest = useTabStore.getState().tabs.find((item) => item.id === tab.id);
+      if (latest?.type === "query" && latest.running && latest.queryId) {
+        void ipc
+          .cancelQuery({ connectionId: latest.connectionId, queryId: latest.queryId })
+          .catch(() => undefined);
+        useAppStore.getState().addActivity({
+          kind: "query",
+          title: "查询已取消",
+          sql: sqlTextRef.current,
+          success: false,
+          errorCode: "QUERY_CANCELLED",
+          errorMessage: "查询标签页已卸载",
+        });
+        updateTab<QueryTab>(latest.id, { running: false, queryId: null });
+      }
     };
+    // `tab.id` is stable for the lifetime of this mounted QueryView instance.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -252,6 +270,15 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
   const runAll = useCallback((): void => {
     void execute();
   }, [execute]);
+
+  const handleClearResults = (): void => {
+    if (tab.running) return;
+    clearTabResults(tab.id);
+    setActiveResultIndex(0);
+    setResultPage(0);
+    setActivePane("results");
+    setExportIndex(null);
+  };
 
   const handleStop = async (): Promise<void> => {
     if (!tab.queryId) return;
@@ -499,6 +526,9 @@ function QueryViewComponent({ tab, active = true }: QueryViewProps) {
               </button>
               <div className="ml-auto flex h-8 items-center gap-1.5 pb-1">
                 {activeResult ? <span className="font-mono text-[10px] text-muted">{formatDuration(activeResult.executionTimeMs)}</span> : null}
+                <Button size="xs" variant="ghost" icon={<X size={12} />} disabled={tab.running || tab.results.length === 0} onClick={handleClearResults}>
+                  清空结果
+                </Button>
                 <Button size="xs" variant="ghost" icon={<Download size={12} />} disabled={!canExport} onClick={() => setExportIndex(activeResultIndex)}>
                   导出
                 </Button>

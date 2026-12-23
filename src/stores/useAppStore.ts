@@ -87,6 +87,14 @@ function initialLogHeight(): number {
   return Number.isFinite(stored) && stored >= 120 && stored <= 480 ? stored : 184;
 }
 
+export const ACTIVITY_SQL_MAX_LENGTH = 2_000;
+
+function truncateActivitySql(sql: string): string {
+  return sql.length > ACTIVITY_SQL_MAX_LENGTH
+    ? `${sql.slice(0, ACTIVITY_SQL_MAX_LENGTH - 1)}…`
+    : sql;
+}
+
 let toastCounter = 0;
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -129,6 +137,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ...item,
       id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       timestamp: new Date().toISOString(),
+      ...(item.sql !== undefined ? { sql: truncateActivitySql(item.sql) } : {}),
     };
     set((state) => ({ activityLogs: [entry, ...state.activityLogs].slice(0, 200) }));
   },

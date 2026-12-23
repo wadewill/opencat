@@ -25,6 +25,8 @@ import { ipc } from "../../api/client";
 import { ConfirmDialog } from "../../components/ui/ConfirmDialog";
 import { Modal } from "../../components/ui/Modal";
 import { Button } from "../../components/ui/Button";
+import { clearAutocompleteCache } from "../../lib/autocompleteCache";
+import { scheduleMetadataRequest } from "../../lib/storeScheduling";
 import { reportIpcError, useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
 import { useTabStore } from "../../stores/useTabStore";
@@ -92,8 +94,23 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   const [dropTarget, setDropTarget] = useState<{ kind: "database" | "table" | "view"; connectionId: string; database: string; table?: string; name: string } | null>(null);
   const [dropConfirmText, setDropConfirmText] = useState("");
   const [dropping, setDropping] = useState(false);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef<Map<string, number>>(new Map());
+  const refreshingAllRef = useRef(false);
+  const [refreshingAll, setRefreshingAll] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      databaseRequestSerials.current = {};
+      schemaRequestSerials.current = {};
+      connectionRequestSerials.current = {};
+    };
+  }, []);
 
   const markLoading = useCallback((key: string, value: boolean) => {
+    if (!mountedRef.current) return;
     setLoadingKeys((previous) => {
       const next = new Set(previous);
       if (value) next.add(key);
@@ -124,16 +141,19 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   const loadDatabases = useCallback(
     async (connectionId: string): Promise<void> => {
       const key = `db:${connectionId}`;
+      if (inFlightRef.current.has(key)) return;
       const serial = nextDatabaseRequest(connectionId);
+      inFlightRef.current.set(key, serial);
       markLoading(key, true);
       try {
-        const databases = await ipc.listDatabases({ connectionId });
-        if (databaseRequestSerials.current[connectionId] !== serial) return;
+        const databases = await scheduleMetadataRequest(() => ipc.listDatabases({ connectionId }));
+        if (databaseRequestSerials.current[connectionId] !== serial || !mountedRef.current) return;
         useConnectionStore.getState().setDatabases(connectionId, databases);
       } catch (error: unknown) {
-        if (databaseRequestSerials.current[connectionId] !== serial) return;
+        if (databaseRequestSerials.current[connectionId] !== serial || !mountedRef.current) return;
         reportIpcError(error, "加载数据库列表失败");
       } finally {
+        if (inFlightRef.current.get(key) === serial) inFlightRef.current.delete(key);
         if (databaseRequestSerials.current[connectionId] === serial) markLoading(key, false);
       }
     },
@@ -143,24 +163,27 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
   const loadDatabaseObjects = useCallback(
     async (connectionId: string, database: string): Promise<void> => {
       const key = `schema:${connectionId}:${database}`;
+      if (inFlightRef.current.has(key)) return;
       const serial = nextSchemaRequest(connectionId, database);
+      inFlightRef.current.set(key, serial);
       markLoading(key, true);
       try {
         const [tables, views, routines] = await Promise.all([
-          ipc.listTables({ connectionId, schema: database }),
-          ipc.listViews({ connectionId, schema: database }),
-          ipc.listRoutines({ connectionId, schema: database }),
+          scheduleMetadataRequest(() => ipc.listTables({ connectionId, schema: database })),
+          scheduleMetadataRequest(() => ipc.listViews({ connectionId, schema: database })),
+          scheduleMetadataRequest(() => ipc.listRoutines({ connectionId, schema: database })),
         ]);
-        if (schemaRequestSerials.current[`${connectionId}:${database}`] !== serial) return;
+        if (schemaRequestSerials.current[`${connectionId}:${database}`] !== serial || !mountedRef.current) return;
         const store = useConnectionStore.getState();
         store.setTables(connectionId, database, tables);
         store.setViews(connectionId, database, views);
         store.setRoutines(connectionId, database, routines);
       } catch (error: unknown) {
-        if (schemaRequestSerials.current[`${connectionId}:${database}`] !== serial) return;
+        if (schemaRequestSerials.current[`${connectionId}:${database}`] !== serial || !mountedRef.current) return;
         reportIpcError(error, "加载数据库对象失败");
       } finally {
-        if (schemaRequestSerials.current[`${connectionId}:${database}`] === serial) markLoading(key, false);
+        if (inFlightRef.current.get(key) === serial) inFlightRef.current.delete(key);
+        if (mountedRef.current && schemaRequestSerials.current[`${connectionId}:${database}`] === serial) markLoading(key, false);
       }
     },
     [markLoading, nextSchemaRequest],
@@ -172,13 +195,13 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
       setStatus(connectionId, "connecting");
       try {
         const status = await ipc.connectConnection({ connectionId });
-        if (connectionRequestSerials.current[connectionId] !== serial) return;
+        if (connectionRequestSerials.current[connectionId] !== serial || !mountedRef.current) return;
         setStatus(connectionId, status);
         useAppStore.getState().pushToast({ kind: "success", title: "连接成功", message: connectionId });
         await loadDatabases(connectionId);
         if (connectionRequestSerials.current[connectionId] === serial && expandAfter) setExpanded(`conn:${connectionId}`, true);
       } catch (error: unknown) {
-        if (connectionRequestSerials.current[connectionId] !== serial) return;
+        if (connectionRequestSerials.current[connectionId] !== serial || !mountedRef.current) return;
         setStatus(connectionId, "error");
         reportIpcError(error, "连接失败");
       }
@@ -193,10 +216,17 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
       for (const key of Object.keys(schemaRequestSerials.current)) {
         if (key.startsWith(`${connectionId}:`)) schemaRequestSerials.current[key] = (schemaRequestSerials.current[key] ?? 0) + 1;
       }
+      for (const key of Array.from(inFlightRef.current.keys())) {
+        if (key === `db:${connectionId}` || key.startsWith(`schema:${connectionId}:`)) {
+          inFlightRef.current.delete(key);
+        }
+      }
       try {
         await ipc.disconnectConnection({ connectionId });
+        if (!mountedRef.current) return;
         setStatus(connectionId, "disconnected");
         invalidateConnection(connectionId);
+        clearAutocompleteCache(connectionId);
         setLoadingKeys((previous) => {
           const next = new Set(previous);
           for (const key of Array.from(next)) {
@@ -211,7 +241,14 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
           return next;
         });
       } catch (error: unknown) {
+        if (!mountedRef.current) return;
         reportIpcError(error, "断开连接失败");
+      } finally {
+        for (const key of Array.from(inFlightRef.current.keys())) {
+          if (key === `db:${connectionId}` || key.startsWith(`schema:${connectionId}:`)) {
+            inFlightRef.current.delete(key);
+          }
+        }
       }
     },
     [invalidateConnection, nextConnectionRequest, nextDatabaseRequest, setStatus],
@@ -304,18 +341,48 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
       const status = useConnectionStore.getState().statuses[connectionId] ?? "disconnected";
       if (status === "connected") {
         await loadDatabases(connectionId);
+        if (!mountedRef.current) return;
         const cache = useConnectionStore.getState().caches[connectionId];
         if (cache?.databases) {
-          for (const database of cache.databases) {
-            if (useConnectionStore.getState().expandedNodes[`db:${connectionId}:${database.name}`]) {
-              await loadDatabaseObjects(connectionId, database.name);
+          const expanded = cache.databases
+            .map((database) => database.name)
+            .filter((database) => useConnectionStore.getState().expandedNodes[`db:${connectionId}:${database}`]);
+          const queue = [...expanded];
+          const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+            while (queue.length > 0) {
+              const database = queue.shift();
+              if (!database) break;
+              await loadDatabaseObjects(connectionId, database);
             }
-          }
+          });
+          await Promise.all(workers);
         }
       }
     },
     [invalidateConnection, loadDatabaseObjects, loadDatabases],
   );
+
+  const handleRefreshAllObjects = useCallback(async (): Promise<void> => {
+    if (refreshingAllRef.current) return;
+    refreshingAllRef.current = true;
+    setRefreshingAll(true);
+    try {
+      const queue = connections
+        .filter((connection) => (useConnectionStore.getState().statuses[connection.id] ?? "disconnected") === "connected")
+        .map((connection) => connection.id);
+      const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const connectionId = queue.shift();
+          if (!connectionId) break;
+          await handleRefreshConnection(connectionId);
+        }
+      });
+      await Promise.all(workers);
+    } finally {
+      refreshingAllRef.current = false;
+      if (mountedRef.current) setRefreshingAll(false);
+    }
+  }, [connections, handleRefreshConnection]);
 
   const handleRefreshSchema = useCallback(
     async (connectionId: string, database: string): Promise<void> => {
@@ -354,6 +421,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
         collation: createDbCollation,
       });
       await loadDatabases(createDbTarget);
+      if (!mountedRef.current) return;
       useAppStore.getState().pushToast({ kind: "success", title: "数据库已创建", message: database.name });
       setCreateDbTarget(null);
       setCreateDbName("");
@@ -393,6 +461,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
         invalidateSchema(dropTarget.connectionId, dropTarget.database);
         await loadDatabaseObjects(dropTarget.connectionId, dropTarget.database);
       }
+      if (!mountedRef.current) return;
       useAppStore.getState().pushToast({ kind: "success", title: "已删除", message: dropTarget.name });
       setDropTarget(null);
       setDropConfirmText("");
@@ -531,6 +600,7 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
                 return next;
               });
               useTabStore.getState().closeTabsForConnection(connectionId);
+              clearAutocompleteCache(connectionId);
               removeConnection(connectionId);
               const list = await ipc.listConnections();
               setConnections(list);
@@ -629,14 +699,11 @@ export function ObjectExplorer({ onCreateTable }: ObjectExplorerProps) {
           type="button"
           aria-label="刷新对象浏览器"
           title="刷新"
-          onClick={() => {
-            for (const connection of connections) {
-              if (statuses[connection.id] === "connected") void handleRefreshConnection(connection.id);
-            }
-          }}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-raised hover:text-ink"
+          disabled={refreshingAll}
+          onClick={() => void handleRefreshAllObjects()}
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-raised hover:text-ink disabled:cursor-wait disabled:opacity-50"
         >
-          <RefreshCw size={13} />
+          <RefreshCw size={13} className={cn(refreshingAll && "animate-spin")} />
         </button>
       </div>
 

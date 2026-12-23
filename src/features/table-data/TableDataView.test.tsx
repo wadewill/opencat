@@ -188,3 +188,38 @@ describe("TableDataView read-only, empty string, and validation semantics", () =
     expect(onCellEdit).toHaveBeenLastCalledWith(0, 0, { kind: "text", value: "" });
   });
 });
+
+describe("TableDataView loading guard", () => {
+  it("ignores page and refresh triggers while a table fetch is in flight", async () => {
+    const tab = await setupTable("benchmark_10000");
+    let resolveFirst: ((value: Awaited<ReturnType<typeof ipc.fetchTableData>>) => void) | null = null;
+    const originalFetch = ipc.fetchTableData.bind(ipc);
+    const firstPromise = new Promise<Awaited<ReturnType<typeof ipc.fetchTableData>>>((resolve) => {
+      resolveFirst = resolve;
+    });
+    let calls = 0;
+    const fetchSpy = vi.spyOn(ipc, "fetchTableData").mockImplementation(async (request) => {
+      calls += 1;
+      if (calls === 1) return firstPromise;
+      return originalFetch(request);
+    });
+    render(<Harness tabId={tab.id} />);
+    await waitFor(() => expect(calls).toBe(1));
+    expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "刷新" })).toBeDisabled();
+    expect(calls).toBe(1);
+
+    const resolve = resolveFirst as ((value: Awaited<ReturnType<typeof ipc.fetchTableData>>) => void) | null;
+    resolve?.(await originalFetch({
+      connectionId: tab.connectionId,
+      schema: tab.database,
+      table: tab.table,
+      page: 0,
+      pageSize: tab.pageSize,
+      sorts: [],
+      whereClause: null,
+    }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "下一页" })).toBeEnabled());
+    fetchSpy.mockRestore();
+  });
+});
