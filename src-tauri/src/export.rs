@@ -11,10 +11,13 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use mysql_async::prelude::Queryable;
 use serde_json::Value as JsonValue;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::time::{timeout, Instant};
 use uuid::Uuid;
 
 use crate::connection::ConnectionManager;
@@ -30,6 +33,48 @@ const MAX_EXPORT_ROWS: u64 = 1_000_000;
 const MAX_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CELL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NULL_AS_LEN: usize = 64;
+const EXPORT_CONCURRENCY: usize = 2;
+const EXPORT_WRITER_QUEUE_CAPACITY: usize = 64;
+const EXPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const EXPORT_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const DIRTY_CONNECTION_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MYSQL_ERR_INTERRUPTED: u32 = 1317;
+
+fn export_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(EXPORT_CONCURRENCY)))
+}
+
+async fn discard_export_connection(conn: mysql_async::Conn) {
+    let _ = timeout(DIRTY_CONNECTION_DISCONNECT_TIMEOUT, conn.disconnect()).await;
+}
+
+async fn cancel_export_query(
+    manager: &ConnectionManager,
+    query_id: &str,
+    connection_id: &str,
+    mysql_conn_id: u32,
+) {
+    let _ = manager.active_queries().mark_cancelled(query_id);
+    kill_export_query(manager, connection_id, mysql_conn_id).await;
+}
+
+async fn kill_export_query(manager: &ConnectionManager, connection_id: &str, mysql_conn_id: u32) {
+    match timeout(
+        Duration::from_secs(5),
+        manager.kill_query(connection_id, mysql_conn_id),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            eprintln!("[export] KILL QUERY {mysql_conn_id} failed: {error}");
+        }
+        Err(elapsed) => {
+            eprintln!("[export] KILL QUERY {mysql_conn_id} timed out: {elapsed}");
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ExportTable {
@@ -434,6 +479,12 @@ impl ExportSink {
                     final_path.display()
                 )));
             }
+            if let Some(parent) = final_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                sync_export_directory(parent)?;
+            }
         }
         Ok((std::mem::take(&mut self.memory), self.bytes_written))
     }
@@ -444,6 +495,86 @@ impl Drop for ExportSink {
         if let Some(temp_path) = self.temp_path.take() {
             let _ = fs::remove_file(temp_path);
         }
+    }
+}
+
+fn sync_export_directory(path: &Path) -> AppResult<()> {
+    #[cfg(unix)]
+    {
+        let directory = File::open(path).map_err(|error| {
+            AppError::export_failed(format!(
+                "Failed to open export directory {} for sync: {error}",
+                path.display()
+            ))
+        })?;
+        directory.sync_all().map_err(|error| {
+            AppError::export_failed(format!(
+                "Failed to sync export directory {}: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// A bounded queue between the async database reader and a dedicated blocking
+/// writer. Keeping serialization in `spawn_blocking` means a slow disk or
+/// `sync_all()` never stalls the Tokio runtime, while the bounded channel
+/// applies backpressure to the MySQL stream.
+type ExportWriterResult = AppResult<(Vec<u8>, u64)>;
+type ExportWriterTask = tokio::task::JoinHandle<ExportWriterResult>;
+
+struct ExportWriter {
+    sender: Option<mpsc::Sender<Vec<u8>>>,
+    task: Option<ExportWriterTask>,
+}
+
+impl ExportWriter {
+    fn spawn(destination: Option<PathBuf>, max_bytes: u64) -> AppResult<Self> {
+        let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(EXPORT_WRITER_QUEUE_CAPACITY);
+        let task = tokio::task::spawn_blocking(move || {
+            let mut sink = ExportSink::new(destination.as_deref(), max_bytes)?;
+            while let Some(chunk) = receiver.blocking_recv() {
+                sink.write_all(&chunk)?;
+            }
+            sink.finish()
+        });
+        Ok(Self {
+            sender: Some(sender),
+            task: Some(task),
+        })
+    }
+
+    async fn write(&self, chunk: Vec<u8>) -> AppResult<()> {
+        self.sender
+            .as_ref()
+            .ok_or_else(|| AppError::internal("Export writer is already closed"))?
+            .send(chunk)
+            .await
+            .map_err(|_| AppError::export_failed("Export writer stopped unexpectedly"))
+    }
+
+    async fn finish(mut self) -> AppResult<(Vec<u8>, u64)> {
+        drop(self.sender.take());
+        let task = self
+            .task
+            .take()
+            .ok_or_else(|| AppError::internal("Export writer already finished"))?;
+        task.await.map_err(|error| {
+            AppError::export_failed(format!("Export writer task failed: {error}"))
+        })?
+    }
+}
+
+impl Drop for ExportWriter {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        // Dropping the channel lets the blocking writer exit; the task handle is
+        // intentionally detached because `JoinHandle` cancellation is async.
     }
 }
 
@@ -606,6 +737,108 @@ impl ExportContext {
         Ok(())
     }
 
+    fn render_start(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        match self.format {
+            ExportFormat::Csv => {
+                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                if let Some(header) = &self.csv_header {
+                    out.extend_from_slice(header);
+                }
+            }
+            ExportFormat::Json => out.push(b'['),
+            ExportFormat::SqlInsert => {}
+        }
+        out
+    }
+
+    fn render_row_chunk(&mut self, rows: &[Vec<CellValue>]) -> AppResult<Vec<u8>> {
+        let mut out = Vec::with_capacity(rows.len().saturating_mul(128).max(64));
+        for row in rows {
+            for cell in row {
+                check_cell_budget(cell)?;
+            }
+            let mut line = std::mem::take(&mut self.line);
+            line.clear();
+            match self.format {
+                ExportFormat::Csv => {
+                    let mut field = std::mem::take(&mut self.field);
+                    for index in 0..self.columns.len() {
+                        if index > 0 {
+                            line.push(b',');
+                        }
+                        field.clear();
+                        push_cell_csv(
+                            &mut field,
+                            row.get(index).unwrap_or(&CellValue::Null),
+                            &self.null_as,
+                        );
+                        push_csv_field(&mut line, &field);
+                    }
+                    self.field = field;
+                    line.extend_from_slice(b"\r\n");
+                    out.extend_from_slice(&line);
+                }
+                ExportFormat::Json => {
+                    line.push(b'{');
+                    for (index, key) in self.json_keys.iter().enumerate() {
+                        if index > 0 {
+                            line.push(b',');
+                        }
+                        line.extend_from_slice(escape_json_string_for_output(key).as_bytes());
+                        line.push(b':');
+                        let cell = row.get(index).unwrap_or(&CellValue::Null);
+                        let rendered =
+                            serde_json::to_string(&cell_to_json(cell)).map_err(|error| {
+                                AppError::export_failed(format!(
+                                    "Failed to serialize JSON cell: {error}"
+                                ))
+                            })?;
+                        line.extend_from_slice(rendered.as_bytes());
+                    }
+                    line.push(b'}');
+                    if self.row_count > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(&line);
+                    self.row_count += 1;
+                }
+                ExportFormat::SqlInsert => {
+                    let (quoted_table, column_list) =
+                        self.sql_header.as_ref().ok_or_else(|| {
+                            AppError::invalid_input("SQL export table name is invalid")
+                        })?;
+                    line.extend_from_slice(b"INSERT INTO ");
+                    line.extend_from_slice(quoted_table.as_bytes());
+                    line.extend_from_slice(b" (");
+                    line.extend_from_slice(column_list.as_bytes());
+                    line.extend_from_slice(b") VALUES (");
+                    for index in 0..self.columns.len() {
+                        if index > 0 {
+                            line.extend_from_slice(b", ");
+                        }
+                        let literal =
+                            try_format_sql_literal(row.get(index).unwrap_or(&CellValue::Null))?;
+                        line.extend_from_slice(literal.as_bytes());
+                    }
+                    line.extend_from_slice(b");\n");
+                    out.extend_from_slice(&line);
+                    self.row_count += 1;
+                }
+            }
+            self.line = line;
+        }
+        Ok(out)
+    }
+
+    fn render_end(&self) -> Vec<u8> {
+        if self.format == ExportFormat::Json {
+            vec![b']']
+        } else {
+            Vec::new()
+        }
+    }
+
     fn write_end(&self, sink: &mut ExportSink) -> AppResult<()> {
         if self.format == ExportFormat::Json {
             sink.write_all(b"]")?;
@@ -616,7 +849,7 @@ impl ExportContext {
 
 struct ExportCancellation {
     registry: Arc<crate::connection::ActiveQueryRegistry>,
-    query_id: Option<String>,
+    query_id: String,
 }
 
 impl ExportCancellation {
@@ -626,21 +859,20 @@ impl ExportCancellation {
         connection_id: &str,
         mysql_conn_id: u32,
     ) -> Self {
-        if let Some(query_id) = query_id.as_deref() {
-            registry.register(
-                query_id.to_string(),
-                connection_id.to_string(),
-                mysql_conn_id,
-            );
-        }
+        let query_id = query_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        registry.register(query_id.clone(), connection_id.to_string(), mysql_conn_id);
         Self { registry, query_id }
     }
 
     fn check(&self) -> AppResult<()> {
-        if self
-            .query_id
-            .as_deref()
-            .is_some_and(|query_id| self.registry.is_cancelled(query_id))
+        // `invalidate_connection` removes registry entries on disconnect. Treat
+        // a missing entry as cancellation too so the export promptly closes
+        // its server session rather than continuing as an orphan query.
+        if self.registry.find(&self.query_id).is_none()
+            || self.registry.is_cancelled(&self.query_id)
         {
             return Err(AppError::query_cancelled(
                 "Export was cancelled by the user",
@@ -652,9 +884,7 @@ impl ExportCancellation {
 
 impl Drop for ExportCancellation {
     fn drop(&mut self) {
-        if let Some(query_id) = self.query_id.as_deref() {
-            self.registry.unregister(query_id);
-        }
+        self.registry.unregister(&self.query_id);
     }
 }
 
@@ -731,6 +961,11 @@ pub async fn export_query_result_on(
         .min(MAX_EXPORT_ROWS);
     let null_as = validate_null_as(request.null_as.as_deref())?;
     let destination = resolve_destination(&request)?;
+    let _permit = export_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("Export concurrency limiter was closed"))?;
 
     if let Some(ExportSource::ResultSet {
         columns,
@@ -758,24 +993,33 @@ pub async fn export_query_result_on(
             request.include_headers,
             &null_as,
         )?;
-        let mut sink = ExportSink::new(destination.as_deref(), MAX_EXPORT_BYTES)?;
-        context.write_start(&mut sink)?;
-        // Stream the borrowed rows instead of cloning the whole result set into
-        // a second `ExportTable` (the old path doubled peak memory for a
-        // million-row export).
+        let writer = ExportWriter::spawn(destination.clone(), MAX_EXPORT_BYTES)?;
+        writer.write(context.render_start()).await?;
         let mut row_count = 0u64;
         let mut limited_truncated = *truncated;
+        let mut chunk = Vec::with_capacity(128);
         for row in rows {
             if row_count >= max_rows {
                 limited_truncated = true;
                 break;
             }
-            validate_result_set_row(row)?;
-            context.write_row(&mut sink, row)?;
+            chunk.push(row.clone());
             row_count += 1;
+            if chunk.len() >= 128 {
+                let bytes = context.render_row_chunk(&chunk)?;
+                writer.write(bytes).await?;
+                chunk.clear();
+            }
         }
-        context.write_end(&mut sink)?;
-        let (_bytes, bytes_written) = sink.finish()?;
+        if !chunk.is_empty() {
+            let bytes = context.render_row_chunk(&chunk)?;
+            writer.write(bytes).await?;
+        }
+        let end = context.render_end();
+        if !end.is_empty() {
+            writer.write(end).await?;
+        }
+        let (_bytes, bytes_written) = writer.finish().await?;
         return Ok(ExportResponse {
             format: request.format,
             destination_path: export_display_destination(destination.as_deref()),
@@ -800,7 +1044,7 @@ pub async fn export_query_result_on(
         return Err(if config.read_only {
             AppError::read_only("Read-only connections cannot execute write-bearing exports")
         } else {
-            AppError::invalid_input("Export SQL must be a read-only SELECT/SHOW statement")
+            AppError::invalid_input("Export SQL must be a single read-only SELECT/SHOW statement")
         });
     }
     let configured_table = request
@@ -820,6 +1064,12 @@ pub async fn export_query_result_on(
 
     let mut conn = manager.get_conn(&request.connection_id).await?;
     let mysql_conn_id = conn.id();
+    let cancellation = ExportCancellation::new(
+        manager.active_queries(),
+        request.query_id.clone(),
+        &request.connection_id,
+        mysql_conn_id,
+    );
     if let Some(schema) = request
         .schema
         .as_deref()
@@ -827,21 +1077,55 @@ pub async fn export_query_result_on(
         .filter(|value| !value.is_empty())
     {
         let quoted_schema = quote_ident(schema)?;
-        conn.query_drop(format!("USE {quoted_schema}"))
-            .await
-            .map_err(|error| crate::mysql_codec::map_mysql_error(error, "query"))?;
-    }
-    let cancellation = ExportCancellation::new(
-        manager.active_queries(),
-        request.query_id.clone(),
-        &request.connection_id,
-        mysql_conn_id,
-    );
-    cancellation.check()?;
-    let mut result = conn
-        .query_iter(sql.as_str())
+        match timeout(
+            EXPORT_IDLE_TIMEOUT,
+            conn.query_drop(format!("USE {quoted_schema}")),
+        )
         .await
-        .map_err(|error| crate::mysql_codec::map_mysql_error(error, "query"))?;
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                discard_export_connection(conn).await;
+                return Err(crate::mysql_codec::map_mysql_error(error, "query"));
+            }
+            Err(_) => {
+                discard_export_connection(conn).await;
+                return Err(AppError::query_cancelled(
+                    "Export schema selection timed out",
+                ));
+            }
+        }
+    }
+    if let Err(error) = cancellation.check() {
+        cancel_export_query(
+            manager,
+            &cancellation.query_id,
+            &request.connection_id,
+            mysql_conn_id,
+        )
+        .await;
+        discard_export_connection(conn).await;
+        return Err(error);
+    }
+    let overall_deadline = Instant::now() + EXPORT_TOTAL_TIMEOUT;
+    let mut result = match timeout(EXPORT_IDLE_TIMEOUT, conn.query_iter(sql.as_str())).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            discard_export_connection(conn).await;
+            return Err(crate::mysql_codec::map_mysql_error(error, "query"));
+        }
+        Err(_) => {
+            cancel_export_query(
+                manager,
+                &cancellation.query_id,
+                &request.connection_id,
+                mysql_conn_id,
+            )
+            .await;
+            discard_export_connection(conn).await;
+            return Err(AppError::query_cancelled("Export query timed out"));
+        }
+    };
     let wire_columns = result
         .columns()
         .map(|slice| slice.to_vec())
@@ -850,49 +1134,242 @@ pub async fn export_query_result_on(
         .iter()
         .map(|column| column.name_str().into_owned())
         .collect::<Vec<_>>();
-    let mut context = ExportContext::new(
+    let mut context = match ExportContext::new(
         request.format,
         &column_names,
         &table_name,
         request.include_headers,
         &null_as,
-    )?;
-    let mut sink = ExportSink::new(destination.as_deref(), MAX_EXPORT_BYTES)?;
-    context.write_start(&mut sink)?;
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            cancel_export_query(
+                manager,
+                &cancellation.query_id,
+                &request.connection_id,
+                mysql_conn_id,
+            )
+            .await;
+            drop(result);
+            discard_export_connection(conn).await;
+            return Err(error);
+        }
+    };
+    let writer = match ExportWriter::spawn(destination.clone(), MAX_EXPORT_BYTES) {
+        Ok(writer) => writer,
+        Err(error) => {
+            cancel_export_query(
+                manager,
+                &cancellation.query_id,
+                &request.connection_id,
+                mysql_conn_id,
+            )
+            .await;
+            drop(result);
+            discard_export_connection(conn).await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = writer.write(context.render_start()).await {
+        cancel_export_query(
+            manager,
+            &cancellation.query_id,
+            &request.connection_id,
+            mysql_conn_id,
+        )
+        .await;
+        drop(writer);
+        drop(result);
+        discard_export_connection(conn).await;
+        return Err(error);
+    }
     let mut row_count = 0u64;
     let mut truncated = false;
-    while let Some(row) = result
-        .next()
-        .await
-        .map_err(|error| crate::mysql_codec::map_mysql_error(error, "query"))?
-    {
-        cancellation.check()?;
-        if row_count >= max_rows {
-            truncated = true;
-            break;
+    let mut pending_rows: Vec<Vec<CellValue>> = Vec::with_capacity(128);
+    let outcome: AppResult<()> = async {
+        loop {
+            if let Err(error) = cancellation.check() {
+                cancel_export_query(
+                    manager,
+                    &cancellation.query_id,
+                    &request.connection_id,
+                    mysql_conn_id,
+                )
+                .await;
+                return Err(error);
+            }
+            let now = Instant::now();
+            if now >= overall_deadline {
+                cancel_export_query(
+                    manager,
+                    &cancellation.query_id,
+                    &request.connection_id,
+                    mysql_conn_id,
+                )
+                .await;
+                return Err(AppError::query_cancelled("Export exceeded its time limit"));
+            }
+            let idle_deadline = now + EXPORT_IDLE_TIMEOUT;
+            let wait_for = idle_deadline.min(overall_deadline).saturating_duration_since(now);
+            let next_row: AppResult<Option<mysql_async::Row>> =
+                match timeout(wait_for, async {
+                    loop {
+                        cancellation.check()?;
+                        tokio::select! {
+                            row = result.next() => {
+                                return row.map_err(|error| {
+                                    if matches!(
+                                        &error,
+                                        mysql_async::Error::Server(server) if u32::from(server.code) == MYSQL_ERR_INTERRUPTED
+                                    ) {
+                                        AppError::query_cancelled("Export was cancelled by the user")
+                                    } else {
+                                        crate::mysql_codec::map_mysql_error(error, "query")
+                                    }
+                                });
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        }
+                    }
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        cancel_export_query(
+                            manager,
+                            &cancellation.query_id,
+                            &request.connection_id,
+                            mysql_conn_id,
+                        )
+                        .await;
+                        return Err(if overall_deadline <= idle_deadline {
+                            AppError::query_cancelled("Export exceeded its time limit")
+                        } else {
+                            AppError::query_cancelled("Export query timed out waiting for rows")
+                        });
+                    }
+                };
+            let Some(row) = next_row? else {
+                break;
+            };
+            if let Err(error) = cancellation.check() {
+                cancel_export_query(
+                    manager,
+                    &cancellation.query_id,
+                    &request.connection_id,
+                    mysql_conn_id,
+                )
+                .await;
+                return Err(error);
+            }
+            if row_count >= max_rows {
+                truncated = true;
+                break;
+            }
+            let decoded = wire_columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    let value = row.as_ref(index).unwrap_or(&mysql_async::Value::NULL);
+                    decode_cell(value, column)
+                })
+                .collect::<Vec<_>>();
+            pending_rows.push(decoded);
+            row_count += 1;
+            if pending_rows.len() >= 128 {
+                let bytes = context.render_row_chunk(&pending_rows)?;
+                timeout(EXPORT_IDLE_TIMEOUT, writer.write(bytes))
+                    .await
+                    .map_err(|_| AppError::export_failed("Export writer queue timed out"))??;
+                pending_rows.clear();
+            }
         }
-        let decoded = wire_columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                let value = row.as_ref(index).unwrap_or(&mysql_async::Value::NULL);
-                decode_cell(value, column)
-            })
-            .collect::<Vec<_>>();
-        context.write_row(&mut sink, &decoded)?;
-        row_count += 1;
+        if !pending_rows.is_empty() {
+            let bytes = context.render_row_chunk(&pending_rows)?;
+            timeout(EXPORT_IDLE_TIMEOUT, writer.write(bytes))
+                .await
+                .map_err(|_| AppError::export_failed("Export writer queue timed out"))??;
+        }
+        let end = context.render_end();
+        if !end.is_empty() {
+            timeout(EXPORT_IDLE_TIMEOUT, writer.write(end))
+                .await
+                .map_err(|_| AppError::export_failed("Export writer queue timed out"))??;
+        }
+        Ok(())
     }
-    let _ = result.drop_result().await;
-    context.write_end(&mut sink)?;
-    let (_bytes, bytes_written) = sink.finish()?;
-    Ok(ExportResponse {
-        format: request.format,
-        destination_path: export_display_destination(destination.as_deref()),
-        bytes_written,
-        row_count,
-        truncated,
-        message: export_message(destination.as_deref(), row_count),
-    })
+    .await;
+
+    if let Err(error) = outcome {
+        // Kill first so the server stops producing rows, then drop the borrowed
+        // result stream and force-close the socket instead of returning it to
+        // the pool in a half-consumed state.
+        cancel_export_query(
+            manager,
+            &cancellation.query_id,
+            &request.connection_id,
+            mysql_conn_id,
+        )
+        .await;
+        drop(result);
+        discard_export_connection(conn).await;
+        return Err(error);
+    }
+    let cleanup_result = match timeout(EXPORT_IDLE_TIMEOUT, result.drop_result()).await {
+        Ok(result) => result,
+        Err(_) => {
+            cancel_export_query(
+                manager,
+                &cancellation.query_id,
+                &request.connection_id,
+                mysql_conn_id,
+            )
+            .await;
+            Err(mysql_async::Error::Other(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Timed out while draining export result",
+            ))))
+        }
+    };
+    if cleanup_result.is_err() {
+        cancel_export_query(
+            manager,
+            &cancellation.query_id,
+            &request.connection_id,
+            mysql_conn_id,
+        )
+        .await;
+        discard_export_connection(conn).await;
+        return Err(AppError::query_cancelled(
+            "Export result cleanup was interrupted",
+        ));
+    }
+    match timeout(EXPORT_IDLE_TIMEOUT, writer.finish()).await {
+        Ok(Ok((_bytes, bytes_written))) => Ok(ExportResponse {
+            format: request.format,
+            destination_path: export_display_destination(destination.as_deref()),
+            bytes_written,
+            row_count,
+            truncated,
+            message: export_message(destination.as_deref(), row_count),
+        }),
+        Ok(Err(error)) => {
+            discard_export_connection(conn).await;
+            Err(error)
+        }
+        Err(_) => {
+            cancel_export_query(
+                manager,
+                &cancellation.query_id,
+                &request.connection_id,
+                mysql_conn_id,
+            )
+            .await;
+            discard_export_connection(conn).await;
+            Err(AppError::export_failed("Export writer timed out"))
+        }
+    }
 }
 
 fn export_message(destination: Option<&Path>, row_count: u64) -> String {
@@ -1207,5 +1684,43 @@ mod tests {
         let (streamed_memory, bytes) = sink.finish().expect("finish");
         assert_eq!(memory, streamed_memory);
         assert_eq!(bytes, memory.len() as u64);
+    }
+    #[test]
+    fn cancellation_generates_and_registers_query_id() {
+        let registry = std::sync::Arc::new(crate::connection::ActiveQueryRegistry::new());
+        let cancellation =
+            super::ExportCancellation::new(registry.clone(), Some("   ".to_string()), "conn-1", 99);
+        assert!(!cancellation.query_id.is_empty());
+        let active = registry
+            .find(&cancellation.query_id)
+            .expect("empty query id must still register with the active registry");
+        assert_eq!(active.connection_id, "conn-1");
+        assert_eq!(active.mysql_conn_id, 99);
+        drop(cancellation);
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn blocking_writer_streams_and_publishes_atomically() {
+        let dir = std::env::temp_dir().join(format!("opencat-export-writer-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("rows.csv");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let writer = super::ExportWriter::spawn(Some(path.clone()), super::MAX_EXPORT_BYTES)
+                .expect("writer");
+            writer.write(b"a,b\r\n".to_vec()).await.expect("header");
+            writer.write(b"1,2\r\n".to_vec()).await.expect("row");
+            let (_, bytes) = writer.finish().await.expect("finish");
+            assert_eq!(bytes, 10);
+        });
+        assert_eq!(
+            std::fs::read(&path).expect("published file"),
+            b"a,b\r\n1,2\r\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

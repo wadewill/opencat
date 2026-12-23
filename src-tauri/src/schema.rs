@@ -1,10 +1,14 @@
 //! Schema browser, DDL introspection, table-data access and row mutations.
 
 use std::collections::{BTreeMap, HashSet};
-use std::time::Instant;
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Row, Value};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::connection::ConnectionManager;
@@ -22,6 +26,88 @@ use crate::types::{
     RowMutation, SchemaRequest, SortDirection, TableDataRequest, TableDataResponse, TableInfo,
     TableRefRequest, TableStructure, ViewInfo,
 };
+
+const METADATA_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const TABLE_DATA_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const DDL_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+const COUNT_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+const COUNT_OPERATION_TIMEOUT: Duration = Duration::from_secs(4);
+const DIRTY_CONNECTION_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const METADATA_QUERY_CONCURRENCY: usize = 4;
+
+fn metadata_query_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(METADATA_QUERY_CONCURRENCY)))
+}
+
+fn query_timeout_error(operation: &str, duration: Duration) -> AppError {
+    AppError::query_failed(
+        format!(
+            "{operation} timed out after {} second(s)",
+            duration.as_secs()
+        ),
+        None,
+        None,
+    )
+}
+
+async fn discard_connection(conn: Conn) {
+    let _ = timeout(DIRTY_CONNECTION_DISCONNECT_TIMEOUT, conn.disconnect()).await;
+}
+
+/// Runs an operation against a connection with a hard deadline. The connection
+/// is returned on success; on error or timeout it is explicitly disconnected
+/// and discarded so a half-consumed result stream never returns to the pool.
+type BoxedConnFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = AppResult<T>> + Send + 'a>>;
+
+async fn run_body_with_timeout<T, Body>(
+    mut conn: Conn,
+    operation: &'static str,
+    duration: Duration,
+    body: Body,
+) -> AppResult<(T, Conn)>
+where
+    Body: for<'a> FnOnce(&'a mut Conn) -> BoxedConnFuture<'a, T>,
+{
+    let mut future = body(&mut conn);
+    match timeout(duration, &mut future).await {
+        Ok(Ok(value)) => {
+            drop(future);
+            Ok((value, conn))
+        }
+        Ok(Err(error)) => {
+            drop(future);
+            discard_connection(conn).await;
+            Err(error)
+        }
+        Err(_) => {
+            drop(future);
+            discard_connection(conn).await;
+            Err(query_timeout_error(operation, duration))
+        }
+    }
+}
+
+async fn with_metadata_limit<T, F>(future: F) -> AppResult<T>
+where
+    F: Future<Output = AppResult<T>>,
+{
+    let permit = metadata_query_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("Metadata query limiter was closed"))?;
+    let result = future.await;
+    drop(permit);
+    result
+}
+
+async fn use_schema_timed(conn: &mut Conn, schema: Option<&str>) -> AppResult<()> {
+    match timeout(METADATA_QUERY_TIMEOUT, use_schema(conn, schema)).await {
+        Ok(result) => result,
+        Err(_) => Err(query_timeout_error("USE schema", METADATA_QUERY_TIMEOUT)),
+    }
+}
 
 fn validate_object_name(value: &str, label: &str) -> AppResult<()> {
     let _ = quote_ident(value)?;
@@ -466,43 +552,55 @@ pub async fn list_databases_on(
     manager: &ConnectionManager,
     connection_id: &str,
 ) -> AppResult<Vec<DatabaseInfo>> {
-    let mut conn = manager.get_conn(connection_id).await?;
-    // One grouped join instead of two correlated subqueries per schema: the old
-    // form re-scanned INFORMATION_SCHEMA.TABLES once for every database.
-    let mut result = conn
-        .query_iter(
-            "SELECT s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME, \
-             agg.SIZE_BYTES, agg.TABLE_COUNT \
-             FROM INFORMATION_SCHEMA.SCHEMATA s \
-             LEFT JOIN ( \
-               SELECT TABLE_SCHEMA, \
-                      COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS SIZE_BYTES, \
-                      SUM(CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 1 ELSE 0 END) AS TABLE_COUNT \
-               FROM INFORMATION_SCHEMA.TABLES GROUP BY TABLE_SCHEMA \
-             ) agg ON agg.TABLE_SCHEMA = s.SCHEMA_NAME \
-             ORDER BY s.SCHEMA_NAME",
+    let conn = manager.get_conn(connection_id).await?;
+    with_metadata_limit(async move {
+        let (databases, _conn) = run_body_with_timeout(
+            conn,
+            "list databases",
+            METADATA_QUERY_TIMEOUT,
+            |conn| Box::pin(async move {
+                // One grouped join instead of two correlated subqueries per schema: the old
+                // form re-scanned INFORMATION_SCHEMA.TABLES once for every database.
+                let mut result = conn
+                    .query_iter(
+                        "SELECT s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME, \
+                         agg.SIZE_BYTES, agg.TABLE_COUNT \
+                         FROM INFORMATION_SCHEMA.SCHEMATA s \
+                         LEFT JOIN ( \
+                           SELECT TABLE_SCHEMA, \
+                                  COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS SIZE_BYTES, \
+                                  SUM(CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 1 ELSE 0 END) AS TABLE_COUNT \
+                           FROM INFORMATION_SCHEMA.TABLES GROUP BY TABLE_SCHEMA \
+                         ) agg ON agg.TABLE_SCHEMA = s.SCHEMA_NAME \
+                         ORDER BY s.SCHEMA_NAME",
+                    )
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                let mut databases = Vec::new();
+                while let Some(row) = result
+                    .next()
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?
+                {
+                    let name = row_text(&row, "SCHEMA_NAME").unwrap_or_default();
+                    let table_count = row_u64(&row, "TABLE_COUNT").unwrap_or(0);
+                    databases.push(DatabaseInfo {
+                        name,
+                        charset: row_text(&row, "DEFAULT_CHARACTER_SET_NAME"),
+                        collation: row_text(&row, "DEFAULT_COLLATION_NAME"),
+                        size_bytes: row_u64(&row, "SIZE_BYTES"),
+                        // `SUM(CASE ...)` yields NULL for schemas without tables.
+                        table_count: Some(table_count),
+                    });
+                }
+                let _ = result.drop_result().await;
+                Ok(databases)
+            }),
         )
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let mut databases = Vec::new();
-    while let Some(row) = result
-        .next()
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?
-    {
-        let name = row_text(&row, "SCHEMA_NAME").unwrap_or_default();
-        let table_count = row_u64(&row, "TABLE_COUNT").unwrap_or(0);
-        databases.push(DatabaseInfo {
-            name,
-            charset: row_text(&row, "DEFAULT_CHARACTER_SET_NAME"),
-            collation: row_text(&row, "DEFAULT_COLLATION_NAME"),
-            size_bytes: row_u64(&row, "SIZE_BYTES"),
-            // `SUM(CASE ...)` yields NULL for schemas without tables.
-            table_count: Some(table_count),
-        });
-    }
-    let _ = result.drop_result().await;
-    Ok(databases)
+        .await?;
+        Ok(databases)
+    })
+    .await
 }
 
 pub async fn create_database_on(
@@ -523,18 +621,26 @@ pub async fn create_database_on(
         sql.push_str(&format!(" COLLATE {collation}"));
     }
 
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    conn.query_drop(sql)
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let created = conn
-        .exec_first::<Row, _, _>(
-            "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME \
-             FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?",
-            (request.name.as_str(),),
-        )
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
+    let name_for_lookup = request.name.clone();
+    let conn = manager.get_conn(&request.connection_id).await?;
+    let (created, _conn) =
+        run_body_with_timeout(conn, "create database", DDL_OPERATION_TIMEOUT, |conn| {
+            let sql = sql.clone();
+            let name_for_lookup = name_for_lookup.clone();
+            Box::pin(async move {
+                conn.query_drop(&sql)
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                conn.exec_first::<Row, _, _>(
+                    "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME \
+                     FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?",
+                    (name_for_lookup.as_str(),),
+                )
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))
+            })
+        })
+        .await?;
     let (charset, collation) = match created {
         Some(row) => (
             row_text(&row, "DEFAULT_CHARACTER_SET_NAME").or(request.charset),
@@ -560,11 +666,16 @@ pub async fn drop_database_on(
         .ensure_writable(connection_id, "DROP DATABASE")
         .await?;
     validate_object_name(database, "Database name")?;
-    let mut conn = manager.get_conn(connection_id).await?;
+    let conn = manager.get_conn(connection_id).await?;
     let sql = format!("DROP DATABASE {}", quote_ident(database)?);
-    conn.query_drop(sql)
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
+    let (_, _conn) = run_body_with_timeout(conn, "drop database", DDL_OPERATION_TIMEOUT, |conn| {
+        Box::pin(async move {
+            conn.query_drop(&sql)
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))
+        })
+    })
+    .await?;
     Ok(())
 }
 
@@ -573,34 +684,41 @@ pub async fn list_tables_on(
     request: SchemaRequest,
 ) -> AppResult<Vec<TableInfo>> {
     validate_object_name(&request.schema, "Schema name")?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    let mut result = conn
-        .exec_iter(
-            "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH AS SIZE_BYTES, \
-             TABLE_COMMENT, UPDATE_TIME FROM INFORMATION_SCHEMA.TABLES \
-             WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
-            (request.schema.as_str(),),
-        )
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let mut tables = Vec::new();
-    while let Some(row) = result
-        .next()
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?
-    {
-        tables.push(TableInfo {
-            schema: row_text(&row, "TABLE_SCHEMA").unwrap_or_else(|| request.schema.clone()),
-            name: row_text(&row, "TABLE_NAME").unwrap_or_default(),
-            engine: row_text(&row, "ENGINE"),
-            row_count: row_u64(&row, "TABLE_ROWS"),
-            size_bytes: row_u64(&row, "SIZE_BYTES"),
-            comment: row_text(&row, "TABLE_COMMENT").filter(|value| !value.is_empty()),
-            updated_at: row_text(&row, "UPDATE_TIME"),
-        });
-    }
-    let _ = result.drop_result().await;
-    Ok(tables)
+    let conn = manager.get_conn(&request.connection_id).await?;
+    with_metadata_limit(async move {
+        let (tables, _conn) = run_body_with_timeout(conn, "list tables", METADATA_QUERY_TIMEOUT, |conn| Box::pin(async move {
+                let mut result = conn
+                    .exec_iter(
+                        "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH AS SIZE_BYTES, \
+                         TABLE_COMMENT, UPDATE_TIME FROM INFORMATION_SCHEMA.TABLES \
+                         WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+                        (request.schema.as_str(),),
+                    )
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                let mut tables = Vec::new();
+                while let Some(row) = result
+                    .next()
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?
+                {
+                    tables.push(TableInfo {
+                        schema: row_text(&row, "TABLE_SCHEMA")
+                            .unwrap_or_else(|| request.schema.clone()),
+                        name: row_text(&row, "TABLE_NAME").unwrap_or_default(),
+                        engine: row_text(&row, "ENGINE"),
+                        row_count: row_u64(&row, "TABLE_ROWS"),
+                        size_bytes: row_u64(&row, "SIZE_BYTES"),
+                        comment: row_text(&row, "TABLE_COMMENT").filter(|value| !value.is_empty()),
+                        updated_at: row_text(&row, "UPDATE_TIME"),
+                    });
+                }
+                let _ = result.drop_result().await;
+                Ok(tables)
+            })).await?;
+        Ok(tables)
+    })
+    .await
 }
 
 pub async fn list_views_on(
@@ -608,34 +726,41 @@ pub async fn list_views_on(
     request: SchemaRequest,
 ) -> AppResult<Vec<ViewInfo>> {
     validate_object_name(&request.schema, "Schema name")?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    let mut result = conn
-        .exec_iter(
-            "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, v.DEFINER, v.SECURITY_TYPE, v.IS_UPDATABLE \
-             FROM INFORMATION_SCHEMA.TABLES t LEFT JOIN INFORMATION_SCHEMA.VIEWS v \
-             ON v.TABLE_SCHEMA = t.TABLE_SCHEMA AND v.TABLE_NAME = t.TABLE_NAME \
-             WHERE t.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'VIEW' ORDER BY t.TABLE_NAME",
-            (request.schema.as_str(),),
-        )
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let mut views = Vec::new();
-    while let Some(row) = result
-        .next()
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?
-    {
-        views.push(ViewInfo {
-            schema: row_text(&row, "TABLE_SCHEMA").unwrap_or_else(|| request.schema.clone()),
-            name: row_text(&row, "TABLE_NAME").unwrap_or_default(),
-            definer: row_text(&row, "DEFINER"),
-            security_type: row_text(&row, "SECURITY_TYPE"),
-            is_updatable: row_text(&row, "IS_UPDATABLE")
-                .is_some_and(|value| value.eq_ignore_ascii_case("YES")),
-        });
-    }
-    let _ = result.drop_result().await;
-    Ok(views)
+    let conn = manager.get_conn(&request.connection_id).await?;
+    with_metadata_limit(async move {
+        let (views, _conn) = run_body_with_timeout(conn, "list views", METADATA_QUERY_TIMEOUT, |conn| Box::pin(async move {
+                let mut result = conn
+                    .exec_iter(
+                        "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, v.DEFINER, v.SECURITY_TYPE, v.IS_UPDATABLE \
+                         FROM INFORMATION_SCHEMA.TABLES t LEFT JOIN INFORMATION_SCHEMA.VIEWS v \
+                         ON v.TABLE_SCHEMA = t.TABLE_SCHEMA AND v.TABLE_NAME = t.TABLE_NAME \
+                         WHERE t.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'VIEW' ORDER BY t.TABLE_NAME",
+                        (request.schema.as_str(),),
+                    )
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                let mut views = Vec::new();
+                while let Some(row) = result
+                    .next()
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?
+                {
+                    views.push(ViewInfo {
+                        schema: row_text(&row, "TABLE_SCHEMA")
+                            .unwrap_or_else(|| request.schema.clone()),
+                        name: row_text(&row, "TABLE_NAME").unwrap_or_default(),
+                        definer: row_text(&row, "DEFINER"),
+                        security_type: row_text(&row, "SECURITY_TYPE"),
+                        is_updatable: row_text(&row, "IS_UPDATABLE")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("YES")),
+                    });
+                }
+                let _ = result.drop_result().await;
+                Ok(views)
+            })).await?;
+        Ok(views)
+    })
+    .await
 }
 
 pub async fn list_routines_on(
@@ -643,37 +768,45 @@ pub async fn list_routines_on(
     request: SchemaRequest,
 ) -> AppResult<Vec<RoutineInfo>> {
     validate_object_name(&request.schema, "Schema name")?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    let mut result = conn
-        .exec_iter(
-            "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, ROUTINE_COMMENT \
-             FROM INFORMATION_SCHEMA.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME",
-            (request.schema.as_str(),),
-        )
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let mut routines = Vec::new();
-    while let Some(row) = result
-        .next()
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?
-    {
-        let routine_type = row_text(&row, "ROUTINE_TYPE").unwrap_or_default();
-        let kind = if routine_type.eq_ignore_ascii_case("FUNCTION") {
-            RoutineKind::Function
-        } else {
-            RoutineKind::Procedure
-        };
-        routines.push(RoutineInfo {
-            schema: row_text(&row, "ROUTINE_SCHEMA").unwrap_or_else(|| request.schema.clone()),
-            name: row_text(&row, "ROUTINE_NAME").unwrap_or_default(),
-            kind,
-            return_type: row_text(&row, "DTD_IDENTIFIER"),
-            comment: row_text(&row, "ROUTINE_COMMENT").filter(|value| !value.is_empty()),
-        });
-    }
-    let _ = result.drop_result().await;
-    Ok(routines)
+    let conn = manager.get_conn(&request.connection_id).await?;
+    with_metadata_limit(async move {
+        let (routines, _conn) = run_body_with_timeout(conn, "list routines", METADATA_QUERY_TIMEOUT, |conn| Box::pin(async move {
+                let mut result = conn
+                    .exec_iter(
+                        "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, ROUTINE_COMMENT \
+                         FROM INFORMATION_SCHEMA.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME",
+                        (request.schema.as_str(),),
+                    )
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                let mut routines = Vec::new();
+                while let Some(row) = result
+                    .next()
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?
+                {
+                    let routine_type = row_text(&row, "ROUTINE_TYPE").unwrap_or_default();
+                    let kind = if routine_type.eq_ignore_ascii_case("FUNCTION") {
+                        RoutineKind::Function
+                    } else {
+                        RoutineKind::Procedure
+                    };
+                    routines.push(RoutineInfo {
+                        schema: row_text(&row, "ROUTINE_SCHEMA")
+                            .unwrap_or_else(|| request.schema.clone()),
+                        name: row_text(&row, "ROUTINE_NAME").unwrap_or_default(),
+                        kind,
+                        return_type: row_text(&row, "DTD_IDENTIFIER"),
+                        comment: row_text(&row, "ROUTINE_COMMENT")
+                            .filter(|value| !value.is_empty()),
+                    });
+                }
+                let _ = result.drop_result().await;
+                Ok(routines)
+            })).await?;
+        Ok(routines)
+    })
+    .await
 }
 
 pub async fn get_table_structure_on(
@@ -682,10 +815,22 @@ pub async fn get_table_structure_on(
 ) -> AppResult<TableStructure> {
     validate_object_name(&request.schema, "Schema name")?;
     validate_object_name(&request.table, "Table name")?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    let structure =
-        get_table_structure_with_conn(&mut conn, &request.schema, &request.table).await?;
-    Ok(structure)
+    let conn = manager.get_conn(&request.connection_id).await?;
+    with_metadata_limit(async move {
+        let (structure, _conn) = run_body_with_timeout(
+            conn,
+            "get table structure",
+            METADATA_QUERY_TIMEOUT,
+            |conn| {
+                Box::pin(async move {
+                    get_table_structure_with_conn(conn, &request.schema, &request.table).await
+                })
+            },
+        )
+        .await?;
+        Ok(structure)
+    })
+    .await
 }
 
 async fn get_table_structure_with_conn(
@@ -1677,13 +1822,19 @@ pub async fn create_table_on(
     .await?;
     validate_object_name(&schema, "Schema name")?;
     let sql = render_create_table_sql_for_schema(&request, Some(&schema))?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    use_schema(&mut conn, Some(&schema)).await?;
-    conn.query_drop(sql)
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    invalidate_column_comment_cache(&schema, &request.table);
-    let structure = get_table_structure_with_conn(&mut conn, &schema, &request.table).await?;
+    let conn = manager.get_conn(&request.connection_id).await?;
+    let (structure, _conn) =
+        run_body_with_timeout(conn, "create table", DDL_OPERATION_TIMEOUT, |conn| {
+            Box::pin(async move {
+                use_schema_timed(conn, Some(&schema)).await?;
+                conn.query_drop(&sql)
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                invalidate_column_comment_cache(&schema, &request.table);
+                get_table_structure_with_conn(conn, &schema, &request.table).await
+            })
+        })
+        .await?;
     Ok(structure)
 }
 
@@ -1894,27 +2045,7 @@ pub async fn alter_table_on(
     for operation in &request.operations {
         clauses.push(render_alter_operation(operation)?);
     }
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    let existing_columns = table_column_info(&mut conn, &schema, &request.table)
-        .await?
-        .0;
-    if existing_columns.is_empty() {
-        return Err(AppError::not_found(format!(
-            "Table '{}.{}' was not found",
-            schema, request.table
-        )));
-    }
-    validate_alter_operations(&existing_columns.into_iter().collect(), &request.operations)?;
-    use_schema(&mut conn, Some(&schema)).await?;
-    let sql = format!(
-        "ALTER TABLE {}.{} {}",
-        quote_ident(&schema)?,
-        quote_ident(&request.table)?,
-        clauses.join(", ")
-    );
-    conn.query_drop(sql)
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
+    let conn = manager.get_conn(&request.connection_id).await?;
     let current_table = request
         .operations
         .iter()
@@ -1924,13 +2055,38 @@ pub async fn alter_table_on(
             _ => None,
         })
         .unwrap_or_else(|| request.table.clone());
-
-    // DDL can change `COLUMN_COMMENT`; drop both the old and the new table name
-    // from the comment cache so the next result set is not stale.
-    invalidate_column_comment_cache(&schema, &request.table);
-    invalidate_column_comment_cache(&schema, &current_table);
-
-    let structure = get_table_structure_with_conn(&mut conn, &schema, &current_table).await?;
+    let sql = format!(
+        "ALTER TABLE {}.{} {}",
+        quote_ident(&schema)?,
+        quote_ident(&request.table)?,
+        clauses.join(", ")
+    );
+    let (structure, _conn) =
+        run_body_with_timeout(conn, "alter table", DDL_OPERATION_TIMEOUT, |conn| {
+            Box::pin(async move {
+                let existing_columns = table_column_info(conn, &schema, &request.table).await?.0;
+                if existing_columns.is_empty() {
+                    return Err(AppError::not_found(format!(
+                        "Table '{}.{}' was not found",
+                        schema, request.table
+                    )));
+                }
+                validate_alter_operations(
+                    &existing_columns.into_iter().collect(),
+                    &request.operations,
+                )?;
+                use_schema_timed(conn, Some(&schema)).await?;
+                conn.query_drop(&sql)
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                // DDL can change `COLUMN_COMMENT`; drop both the old and the new table name
+                // from the comment cache so the next result set is not stale.
+                invalidate_column_comment_cache(&schema, &request.table);
+                invalidate_column_comment_cache(&schema, &current_table);
+                get_table_structure_with_conn(conn, &schema, &current_table).await
+            })
+        })
+        .await?;
     Ok(structure)
 }
 
@@ -1940,34 +2096,37 @@ pub async fn drop_table_on(manager: &ConnectionManager, request: TableRefRequest
         .await?;
     validate_object_name(&request.schema, "Schema name")?;
     validate_object_name(&request.table, "Table name")?;
-    let mut conn = manager.get_conn(&request.connection_id).await?;
-    let object_type = conn
-        .exec_first::<String, _, _>(
-            "SELECT TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-            (&request.schema, &request.table),
-        )
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?
-        .ok_or_else(|| {
-            AppError::not_found(format!(
-                "Table or view '{}.{}' was not found",
-                request.schema, request.table
-            ))
-        })?;
-    let keyword = if object_type.eq_ignore_ascii_case("VIEW") {
-        "DROP VIEW"
-    } else {
-        "DROP TABLE"
-    };
-    let sql = format!(
-        "{keyword} {}.{}",
-        quote_ident(&request.schema)?,
-        quote_ident(&request.table)?
-    );
-    conn.query_drop(sql)
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    invalidate_column_comment_cache(&request.schema, &request.table);
+    let conn = manager.get_conn(&request.connection_id).await?;
+    let (_, _conn) = run_body_with_timeout(conn, "drop table", DDL_OPERATION_TIMEOUT, |conn| Box::pin(async move {
+            let object_type = conn
+                .exec_first::<String, _, _>(
+                    "SELECT TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    (&request.schema, &request.table),
+                )
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))?
+                .ok_or_else(|| {
+                    AppError::not_found(format!(
+                        "Table or view '{}.{}' was not found",
+                        request.schema, request.table
+                    ))
+                })?;
+            let keyword = if object_type.eq_ignore_ascii_case("VIEW") {
+                "DROP VIEW"
+            } else {
+                "DROP TABLE"
+            };
+            let sql = format!(
+                "{keyword} {}.{}",
+                quote_ident(&request.schema)?,
+                quote_ident(&request.table)?
+            );
+            conn.query_drop(sql)
+                .await
+                .map_err(|error| map_mysql_error(error, "query"))?;
+            invalidate_column_comment_cache(&request.schema, &request.table);
+            Ok(())
+        })).await?;
     Ok(())
 }
 
@@ -2002,13 +2161,242 @@ async fn table_column_info(
     Ok((columns, primary_key))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableDataCount {
+    total_rows: Option<u64>,
+    exact: bool,
+}
+
+fn resolve_table_page(requested_page: u32, page_size: u32, total_rows: Option<u64>) -> u32 {
+    let Some(total_rows) = total_rows else {
+        return requested_page;
+    };
+    let total_pages = if total_rows == 0 {
+        1
+    } else {
+        total_rows.div_ceil(u64::from(page_size))
+    };
+    u64::from(requested_page)
+        .min(total_pages.saturating_sub(1))
+        .min(u64::from(u32::MAX)) as u32
+}
+
+fn infer_table_total(
+    exact_count: Option<u64>,
+    estimate: Option<u64>,
+    page_offset: u64,
+    rows_on_page: u64,
+    page_size: u32,
+) -> TableDataCount {
+    if let Some(total_rows) = exact_count {
+        return TableDataCount {
+            total_rows: Some(total_rows),
+            exact: true,
+        };
+    }
+    if let Some(total_rows) = estimate.filter(|value| *value > 0) {
+        return TableDataCount {
+            total_rows: Some(total_rows),
+            exact: false,
+        };
+    }
+    let has_more = rows_on_page >= u64::from(page_size);
+    TableDataCount {
+        total_rows: Some(
+            page_offset
+                .saturating_add(rows_on_page)
+                .saturating_add(if has_more { u64::from(page_size) } else { 0 }),
+        ),
+        exact: false,
+    }
+}
+
+enum TableDataCountAttempt {
+    Value(TableDataCount),
+    TimedOut,
+}
+
+async fn attempt_table_data_count(
+    conn: &mut Conn,
+    schema: &str,
+    table: &str,
+    where_sql: &str,
+) -> AppResult<TableDataCountAttempt> {
+    let qualified = format!("{}.{}", quote_ident(schema)?, quote_ident(table)?);
+    let has_filter = !where_sql.is_empty();
+    let estimate_sql = "SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES \
+                        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+    let count_sql = format!("SELECT COUNT(*) FROM {qualified}{where_sql}");
+
+    if !has_filter {
+        // For an unfiltered page the optimizer estimate is cheap and preferred.
+        match conn
+            .exec_first::<u64, _, _>(estimate_sql, (schema, table))
+            .await
+        {
+            Ok(Some(rows)) if rows > 0 => {
+                return Ok(TableDataCountAttempt::Value(TableDataCount {
+                    total_rows: Some(rows),
+                    exact: false,
+                }));
+            }
+            Ok(_) | Err(_) => {}
+        }
+        // INFORMATION_SCHEMA returned 0/null for a small/new table: protect the
+        // fallback exact count with a short deadline.
+        match timeout(
+            COUNT_QUERY_TIMEOUT,
+            conn.query_first::<u64, _>(count_sql.as_str()),
+        )
+        .await
+        {
+            Ok(Ok(total)) => {
+                return Ok(TableDataCountAttempt::Value(TableDataCount {
+                    total_rows: Some(total.unwrap_or(0)),
+                    exact: true,
+                }));
+            }
+            Ok(Err(_)) => {}
+            Err(_) => return Ok(TableDataCountAttempt::TimedOut),
+        }
+        return Ok(TableDataCountAttempt::Value(TableDataCount {
+            total_rows: Some(0),
+            exact: false,
+        }));
+    }
+
+    // Filtered pages must never wait indefinitely for an exact table count.
+    match timeout(
+        COUNT_QUERY_TIMEOUT,
+        conn.query_first::<u64, _>(count_sql.as_str()),
+    )
+    .await
+    {
+        Ok(Ok(total)) => {
+            return Ok(TableDataCountAttempt::Value(TableDataCount {
+                total_rows: Some(total.unwrap_or(0)),
+                exact: true,
+            }));
+        }
+        Ok(Err(_)) => {}
+        Err(_) => return Ok(TableDataCountAttempt::TimedOut),
+    }
+
+    // Exact counting failed or timed out on a huge filtered table: run a tiny
+    // cheap estimate query and mark the result non-exact.
+    match conn
+        .exec_first::<u64, _, _>(estimate_sql, (schema, table))
+        .await
+    {
+        Ok(Some(rows)) => Ok(TableDataCountAttempt::Value(TableDataCount {
+            total_rows: Some(rows).filter(|value| *value > 0),
+            exact: false,
+        })),
+        Ok(None) | Err(_) => Ok(TableDataCountAttempt::Value(TableDataCount {
+            total_rows: None,
+            exact: false,
+        })),
+    }
+}
+
+struct TablePageRequest<'a> {
+    schema: &'a str,
+    table: &'a str,
+    order_parts: &'a [String],
+    page_size: u32,
+    page: u32,
+    where_sql: &'a str,
+    use_snapshot: bool,
+}
+
+async fn fetch_table_data_page(
+    conn: &mut Conn,
+    request: &TablePageRequest<'_>,
+) -> AppResult<(Vec<mysql_async::Column>, Vec<Vec<CellValue>>)> {
+    let TablePageRequest {
+        schema,
+        table,
+        order_parts,
+        page_size,
+        page,
+        where_sql,
+        use_snapshot,
+    } = request;
+    let schema = *schema;
+    let table = *table;
+    let page_size = *page_size;
+    let page = *page;
+    let where_sql = *where_sql;
+    let use_snapshot = *use_snapshot;
+    let qualified = format!("{}.{}", quote_ident(schema)?, quote_ident(table)?);
+    let order_sql = if order_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order_parts.join(", "))
+    };
+    let select_sql = format!("SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT ? OFFSET ?");
+    let offset = u64::from(page).saturating_mul(u64::from(page_size));
+
+    if use_snapshot {
+        conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?;
+    }
+
+    let page_result: AppResult<(Vec<mysql_async::Column>, Vec<Vec<CellValue>>)> = async {
+        let mut result = conn
+            .exec_iter(select_sql, (u64::from(page_size), offset))
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?;
+        let wire_columns = result
+            .columns()
+            .map(|slice| slice.to_vec())
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        while let Some(row) = result
+            .next()
+            .await
+            .map_err(|error| map_mysql_error(error, "query"))?
+        {
+            rows.push(decode_row(&row));
+        }
+        let _ = result.drop_result().await;
+        Ok((wire_columns, rows))
+    }
+    .await;
+
+    match page_result {
+        Ok(values) => {
+            if use_snapshot
+                && timeout(Duration::from_secs(2), conn.query_drop("COMMIT"))
+                    .await
+                    .is_err()
+            {
+                // The outer deadline reports timeout and discards this socket.
+                return Err(query_timeout_error(
+                    "commit table data snapshot",
+                    Duration::from_secs(2),
+                ));
+            }
+            Ok(values)
+        }
+        Err(error) => {
+            if use_snapshot {
+                let _ = timeout(Duration::from_secs(2), conn.query_drop("ROLLBACK")).await;
+            }
+            // The caller's with_conn_timeout wrapper discards the connection on
+            // any error, so a partially consumed result is never pooled.
+            Err(error)
+        }
+    }
+}
+
 pub async fn fetch_table_data_on(
     manager: &ConnectionManager,
     request: TableDataRequest,
 ) -> AppResult<TableDataResponse> {
     validate_object_name(&request.table, "Table name")?;
     let started = Instant::now();
-    let mut conn = manager.get_conn(&request.connection_id).await?;
     let schema = resolve_schema_from_storage(
         manager,
         &request.connection_id,
@@ -2017,47 +2405,13 @@ pub async fn fetch_table_data_on(
     )
     .await?;
     validate_object_name(&schema, "Schema name")?;
-    let (columns, primary_key_columns) =
-        table_column_info(&mut conn, &schema, &request.table).await?;
-    if columns.is_empty() {
-        return Err(AppError::not_found(format!(
-            "Table '{}.{}' was not found",
-            schema, request.table
-        )));
-    }
 
-    let mut order_parts = Vec::new();
-    for sort in &request.sorts {
-        if !columns.iter().any(|column| column == &sort.column) {
-            return Err(AppError::invalid_input(format!(
-                "Sort column '{}' does not exist in table '{}'",
-                sort.column, request.table
-            )));
-        }
-        let direction = match sort.direction {
-            SortDirection::Asc => "ASC",
-            SortDirection::Desc => "DESC",
-        };
-        order_parts.push(format!("{} {direction}", quote_ident(&sort.column)?));
-    }
-    if order_parts.is_empty() && !primary_key_columns.is_empty() {
-        for column in &primary_key_columns {
-            order_parts.push(format!("{} ASC", quote_ident(column)?));
-        }
-    }
-
-    // The IPC contract uses zero-based pages (page 0 is the first page), matching
-    // the React workbench and mock server.
-    // The UI defaults to 1,000 rows per page; callers may omit pageSize or pass
-    // 0 to select that safe default. Keep the hard cap at 5,000 rows.
     let requested_page_size = request.page_size.unwrap_or(1_000);
     let page_size = if requested_page_size == 0 {
         1_000
     } else {
         requested_page_size.clamp(1, 5_000)
     };
-    let requested_page = request.page;
-    let qualified = format!("{}.{}", quote_ident(&schema)?, quote_ident(&request.table)?);
     let where_clause = request
         .where_clause
         .as_deref()
@@ -2070,112 +2424,136 @@ pub async fn fetch_table_data_on(
         .map(|clause| format!(" WHERE {clause}"))
         .unwrap_or_default();
 
-    // An unfiltered `COUNT(*)` scans the whole table (or a full index) and is
-    // far more expensive than fetching the page itself, so use the optimizer's
-    // estimate from INFORMATION_SCHEMA when no filter is applied. The exact
-    // count is only computed for filtered queries, where no cheap estimate
-    // exists.
-    // Run count and page against one consistent read-only snapshot so the
-    // returned page cannot disagree with the total during concurrent writes.
-    conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let exact_count_sql = format!("SELECT COUNT(*) AS TOTAL FROM {qualified}{where_sql}");
-    let estimate_sql = "SELECT TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES \
-                        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
-    let snapshot_result = async {
-        let (total_rows, total_rows_exact) = if where_sql.is_empty() {
-            let estimated = conn
-                .exec_first::<Option<u64>, _, _>(
-                    estimate_sql,
-                    (schema.as_str(), request.table.as_str()),
+    let conn = manager.get_conn(&request.connection_id).await?;
+    let (columns, primary_key_columns, order_parts, conn) = {
+        let columns_schema = schema.clone();
+        let columns_table = request.table.clone();
+        let ((columns, primary_key_columns), conn) = run_body_with_timeout(
+            conn,
+            "fetch table columns",
+            METADATA_QUERY_TIMEOUT,
+            |conn| {
+                Box::pin(
+                    async move { table_column_info(conn, &columns_schema, &columns_table).await },
                 )
-                .await
-                .map_err(|error| map_mysql_error(error, "query"))?
-                .flatten()
-                .unwrap_or(0);
-            if estimated > 0 {
-                (estimated, false)
-            } else {
-                let exact = conn
-                    .query_first::<u64, _>(exact_count_sql.as_str())
-                    .await
-                    .map_err(|error| map_mysql_error(error, "query"))?
-                    .unwrap_or(0);
-                (exact, true)
-            }
-        } else {
-            let exact = conn
-                .query_first::<u64, _>(exact_count_sql.as_str())
-                .await
-                .map_err(|error| map_mysql_error(error, "query"))?
-                .unwrap_or(0);
-            (exact, true)
-        };
-        let total_pages = if total_rows == 0 {
-            1
-        } else {
-            total_rows.div_ceil(u64::from(page_size))
-        };
-        let page = u64::from(requested_page).min(total_pages.saturating_sub(1)) as u32;
-        let offset = u64::from(page).saturating_mul(u64::from(page_size));
-
-        let order_sql = if order_parts.is_empty() {
-            String::new()
-        } else {
-            format!(" ORDER BY {}", order_parts.join(", "))
-        };
-        let select_sql =
-            format!("SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT ? OFFSET ?");
-
-        let (wire_columns, rows) = {
-            let mut result = conn
-                .exec_iter(select_sql, (page_size as u64, offset))
-                .await
-                .map_err(|error| map_mysql_error(error, "query"))?;
-            let wire_columns = result
-                .columns()
-                .map(|slice| slice.to_vec())
-                .unwrap_or_default();
-            let mut rows = Vec::new();
-            while let Some(row) = result
-                .next()
-                .await
-                .map_err(|error| map_mysql_error(error, "query"))?
-            {
-                rows.push(decode_row(&row));
-            }
-            let _ = result.drop_result().await;
-            (wire_columns, rows)
-        };
-        let mut query_columns = wire_columns
-            .iter()
-            .map(query_column_from_column)
-            .collect::<Vec<_>>();
-        attach_column_comments(&mut conn, &wire_columns, &mut query_columns).await?;
-        Ok::<_, AppError>((page, total_rows, total_rows_exact, query_columns, rows))
-    };
-    let (page, total_rows, total_rows_exact, query_columns, rows) = match snapshot_result.await {
-        Ok((page, total_rows, total_rows_exact, query_columns, rows)) => {
-            let _ = conn.query_drop("COMMIT").await;
-            (page, total_rows, total_rows_exact, query_columns, rows)
+            },
+        )
+        .await?;
+        if columns.is_empty() {
+            return Err(AppError::not_found(format!(
+                "Table '{}.{}' was not found",
+                schema, request.table
+            )));
         }
-        Err(error) => {
-            let _ = conn.query_drop("ROLLBACK").await;
-            return Err(error);
+        let mut order_parts = Vec::new();
+        for sort in &request.sorts {
+            if !columns.iter().any(|column| column == &sort.column) {
+                return Err(AppError::invalid_input(format!(
+                    "Sort column '{}' does not exist in table '{}'",
+                    sort.column, request.table
+                )));
+            }
+            let direction = match sort.direction {
+                SortDirection::Asc => "ASC",
+                SortDirection::Desc => "DESC",
+            };
+            order_parts.push(format!("{} {direction}", quote_ident(&sort.column)?));
         }
+        if order_parts.is_empty() && !primary_key_columns.is_empty() {
+            for column in &primary_key_columns {
+                order_parts.push(format!("{} ASC", quote_ident(column)?));
+            }
+        }
+        (columns, primary_key_columns, order_parts, conn)
     };
 
-    Ok(TableDataResponse {
-        columns: query_columns,
-        rows,
-        primary_key_columns,
-        total_rows: Some(total_rows),
-        total_rows_exact,
-        page,
-        page_size,
-        execution_time_ms: started.elapsed().as_millis() as u64,
-    })
+    let count_schema = schema.clone();
+    let count_table = request.table.clone();
+    let count_where = where_sql.clone();
+    let count_outcome =
+        run_body_with_timeout(conn, "count table rows", COUNT_OPERATION_TIMEOUT, |conn| {
+            Box::pin(async move {
+                attempt_table_data_count(conn, &count_schema, &count_table, &count_where).await
+            })
+        })
+        .await;
+    let count_timed_out = count_outcome.is_err();
+    let (count_after_refresh, conn) = match count_outcome {
+        Ok((TableDataCountAttempt::Value(count), conn)) => (count, conn),
+        Ok((TableDataCountAttempt::TimedOut, timed_out_conn)) => {
+            // A COUNT(*) inner timeout leaves the socket with a possible
+            // in-flight command. Never return it to the pool.
+            discard_connection(timed_out_conn).await;
+            let fresh = manager.get_conn(&request.connection_id).await?;
+            (TableDataCount::default_placeholder(), fresh)
+        }
+        Err(_) => {
+            // A timed-out COUNT(*) leaves the socket with an in-flight command.
+            // Drop it and acquire a fresh clean connection for the actual page.
+            let fresh = manager.get_conn(&request.connection_id).await?;
+            (TableDataCount::default_placeholder(), fresh)
+        }
+    };
+    let use_snapshot = count_after_refresh.exact;
+    let page = resolve_table_page(request.page, page_size, count_after_refresh.total_rows);
+
+    let (response, _conn) =
+        run_body_with_timeout(conn, "fetch table data", TABLE_DATA_QUERY_TIMEOUT, |conn| {
+            Box::pin(async move {
+                let (wire_columns, rows) = fetch_table_data_page(
+                    conn,
+                    &TablePageRequest {
+                        schema: &schema,
+                        table: &request.table,
+                        order_parts: &order_parts,
+                        page_size,
+                        page,
+                        where_sql: &where_sql,
+                        use_snapshot,
+                    },
+                )
+                .await?;
+                let offset = u64::from(page).saturating_mul(u64::from(page_size));
+                let count = if count_timed_out {
+                    infer_table_total(
+                        None,
+                        count_after_refresh.total_rows,
+                        offset,
+                        rows.len() as u64,
+                        page_size,
+                    )
+                } else {
+                    count_after_refresh
+                };
+                let mut query_columns = wire_columns
+                    .iter()
+                    .map(query_column_from_column)
+                    .collect::<Vec<_>>();
+                attach_column_comments(conn, &wire_columns, &mut query_columns).await?;
+                let _ = &columns;
+                Ok(TableDataResponse {
+                    columns: query_columns,
+                    rows,
+                    primary_key_columns,
+                    total_rows: count.total_rows,
+                    total_rows_exact: count.exact,
+                    page,
+                    page_size,
+                    execution_time_ms: started.elapsed().as_millis() as u64,
+                })
+            })
+        })
+        .await?;
+    Ok(response)
+}
+
+impl TableDataCount {
+    fn default_placeholder() -> Self {
+        Self {
+            total_rows: None,
+            exact: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2452,7 +2830,7 @@ pub async fn apply_table_changes_on(
         });
     }
     if request.preview_only {
-        let mut conn = manager.get_conn(&request.connection_id).await?;
+        let conn = manager.get_conn(&request.connection_id).await?;
         let schema = resolve_schema_from_storage(
             manager,
             &request.connection_id,
@@ -2461,7 +2839,20 @@ pub async fn apply_table_changes_on(
         )
         .await?;
         validate_object_name(&schema, "Schema name")?;
-        let (columns, primary_keys) = table_column_info(&mut conn, &schema, &request.table).await?;
+        let preview_schema = schema.clone();
+        let preview_table = request.table.clone();
+        let (columns, primary_keys) = run_body_with_timeout(
+            conn,
+            "preview table changes",
+            METADATA_QUERY_TIMEOUT,
+            |conn| {
+                Box::pin(
+                    async move { table_column_info(conn, &preview_schema, &preview_table).await },
+                )
+            },
+        )
+        .await?
+        .0;
         if columns.is_empty() {
             return Err(AppError::not_found(format!(
                 "Table '{}.{}' was not found",
@@ -2485,7 +2876,7 @@ pub async fn apply_table_changes_on(
         });
     }
 
-    let mut conn = manager.get_conn(&request.connection_id).await?;
+    let conn = manager.get_conn(&request.connection_id).await?;
     let schema = resolve_schema_from_storage(
         manager,
         &request.connection_id,
@@ -2494,61 +2885,68 @@ pub async fn apply_table_changes_on(
     )
     .await?;
     validate_object_name(&schema, "Schema name")?;
-    let (columns, primary_keys) = table_column_info(&mut conn, &schema, &request.table).await?;
-    if columns.is_empty() {
-        return Err(AppError::not_found(format!(
-            "Table '{}.{}' was not found",
-            schema, request.table
-        )));
-    }
-
-    let table_sql = format!("{}.{}", quote_ident(&schema)?, quote_ident(&request.table)?);
-    let built = build_mutations(&request, &table_sql, &columns, &primary_keys).await?;
-
     let started = Instant::now();
-    conn.query_drop("START TRANSACTION")
-        .await
-        .map_err(|error| map_mysql_error(error, "query"))?;
-    let mut statements = Vec::with_capacity(built.len());
-    let mut affected_rows = 0u64;
-    for item in built {
-        let (sql, preview, params) = match item {
-            BuiltMutation::Execute {
-                sql,
-                preview,
-                params,
-            } => (sql, preview, params),
-            BuiltMutation::Preview { sql } => (sql.clone(), sql, Vec::new()),
-        };
-        let execution = if params.is_empty() {
-            conn.query_drop(&sql).await.map(|_| conn.affected_rows())
-        } else {
-            conn.exec_drop(&sql, params)
-                .await
-                .map(|_| conn.affected_rows())
-        };
-        match execution {
-            Ok(rows) => {
-                affected_rows = affected_rows.saturating_add(rows);
-                statements.push(preview);
-            }
-            Err(error) => {
-                let _ = conn.query_drop("ROLLBACK").await;
-                return Err(map_mysql_error(error, "query"));
-            }
-        }
-    }
-    if let Err(error) = conn.query_drop("COMMIT").await {
-        let _ = conn.query_drop("ROLLBACK").await;
-        return Err(map_mysql_error(error, "query"));
-    }
-    Ok(ApplyChangesResponse {
-        preview_only: false,
-        statements,
-        applied: true,
-        affected_rows,
-        execution_time_ms: started.elapsed().as_millis() as u64,
-    })
+    let (response, _conn) =
+        run_body_with_timeout(conn, "apply table changes", DDL_OPERATION_TIMEOUT, |conn| {
+            Box::pin(async move {
+                let (columns, primary_keys) =
+                    table_column_info(conn, &schema, &request.table).await?;
+                if columns.is_empty() {
+                    return Err(AppError::not_found(format!(
+                        "Table '{}.{}' was not found",
+                        schema, request.table
+                    )));
+                }
+                let table_sql =
+                    format!("{}.{}", quote_ident(&schema)?, quote_ident(&request.table)?);
+                let built = build_mutations(&request, &table_sql, &columns, &primary_keys).await?;
+                conn.query_drop("START TRANSACTION")
+                    .await
+                    .map_err(|error| map_mysql_error(error, "query"))?;
+                let mut statements = Vec::with_capacity(built.len());
+                let mut affected_rows = 0u64;
+                for item in built {
+                    let (sql, preview, params) = match item {
+                        BuiltMutation::Execute {
+                            sql,
+                            preview,
+                            params,
+                        } => (sql, preview, params),
+                        BuiltMutation::Preview { sql } => (sql.clone(), sql, Vec::new()),
+                    };
+                    let execution = if params.is_empty() {
+                        conn.query_drop(&sql).await.map(|_| conn.affected_rows())
+                    } else {
+                        conn.exec_drop(&sql, params)
+                            .await
+                            .map(|_| conn.affected_rows())
+                    };
+                    match execution {
+                        Ok(rows) => {
+                            affected_rows = affected_rows.saturating_add(rows);
+                            statements.push(preview);
+                        }
+                        Err(error) => {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                            return Err(map_mysql_error(error, "query"));
+                        }
+                    }
+                }
+                if let Err(error) = conn.query_drop("COMMIT").await {
+                    let _ = conn.query_drop("ROLLBACK").await;
+                    return Err(map_mysql_error(error, "query"));
+                }
+                Ok(ApplyChangesResponse {
+                    preview_only: false,
+                    statements,
+                    applied: true,
+                    affected_rows,
+                    execution_time_ms: started.elapsed().as_millis() as u64,
+                })
+            })
+        })
+        .await?;
+    Ok(response)
 }
 
 // Public preview builders used by unit tests and command wiring.
@@ -3413,5 +3811,29 @@ mod tests {
             },
         ];
         assert!(validate_alter_operations(&existing, &two_renames).is_err());
+    }
+    #[test]
+    fn pagination_clamps_page_and_infers_non_exact_totals() {
+        assert_eq!(super::resolve_table_page(8, 1_000, Some(1_201)), 1);
+        assert_eq!(super::resolve_table_page(0, 1_000, Some(0)), 0);
+        assert_eq!(super::resolve_table_page(4, 1_000, None), 4);
+
+        let inferred = super::infer_table_total(None, None, 2_000, 1_000, 1_000);
+        assert_eq!(inferred.total_rows, Some(4_000));
+        assert!(!inferred.exact);
+
+        let filtered_fallback = super::infer_table_total(None, Some(42), 0, 10, 100);
+        assert_eq!(filtered_fallback.total_rows, Some(42));
+        assert!(!filtered_fallback.exact);
+    }
+
+    #[test]
+    fn metadata_query_limiter_is_shared_and_capped() {
+        let semaphore = super::metadata_query_semaphore();
+        assert_eq!(
+            semaphore.available_permits(),
+            super::METADATA_QUERY_CONCURRENCY
+        );
+        assert!(std::ptr::eq(semaphore, super::metadata_query_semaphore()));
     }
 }

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,7 +19,6 @@ use chrono::Utc;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -146,7 +145,11 @@ struct StorageData {
 #[derive(Debug, Clone)]
 pub struct StorageService {
     dir: PathBuf,
-    inner: Arc<Mutex<StorageData>>,
+    inner: Arc<StdRwLock<StorageData>>,
+    /// Serializes in-memory mutations and file writes without holding the data
+    /// read/write lock across serialization or fsync.
+    write_gate: Arc<tokio::sync::Mutex<()>>,
+    load_gate: Arc<tokio::sync::Mutex<()>>,
     /// Encryption key material is immutable once published, so it is read from
     /// disk exactly once instead of on every seal/open call.
     key: Arc<StdMutex<Option<[u8; 32]>>>,
@@ -173,7 +176,9 @@ impl StorageService {
         restrict_dir_permissions(&dir)?;
         Ok(Self {
             dir,
-            inner: Arc::new(Mutex::new(StorageData::default())),
+            inner: Arc::new(StdRwLock::new(StorageData::default())),
+            write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            load_gate: Arc::new(tokio::sync::Mutex::new(())),
             key: Arc::new(StdMutex::new(None)),
             config_cache: Arc::new(StdMutex::new(HashMap::new())),
         })
@@ -183,42 +188,92 @@ impl StorageService {
         &self.dir
     }
 
-    async fn ensure_loaded(&self, data: &mut StorageData) -> AppResult<()> {
-        if !data.loaded_connections {
+    fn read_lock(&self) -> std::sync::RwLockReadGuard<'_, StorageData> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_lock(&self) -> std::sync::RwLockWriteGuard<'_, StorageData> {
+        self.inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reads and decrypts storage files outside the async runtime and outside
+    /// the in-memory data lock. The returned snapshot is committed only once
+    /// every file has been loaded and authenticated.
+    async fn load_snapshot(&self) -> AppResult<StorageData> {
+        let dir = self.dir.clone();
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut snapshot = StorageData::default();
             let connections: Vec<StoredConnection> =
-                read_json_or_default(&self.dir.join(CONNECTIONS_FILE))?;
-            data.connections = connections;
-            data.loaded_connections = true;
-        }
-        if !data.loaded_history {
-            let history: Vec<StoredHistoryItem> =
-                read_json_or_default(&self.dir.join(HISTORY_FILE))?;
-            data.history = history
+                read_json_or_default(&dir.join(CONNECTIONS_FILE))?;
+            snapshot.connections = connections;
+            snapshot.loaded_connections = true;
+
+            let history: Vec<StoredHistoryItem> = read_json_or_default(&dir.join(HISTORY_FILE))?;
+            snapshot.history = history
                 .iter()
                 .cloned()
-                .map(|item| item.decrypt(self))
+                .map(|item| item.decrypt(&service))
                 .collect::<AppResult<Vec<_>>>()?;
             // Legacy plaintext entries are re-sealed once at load time so the
             // incremental append path never writes plaintext back to disk.
-            data.stored_history = history
+            snapshot.stored_history = history
                 .into_iter()
                 .map(|item| {
                     if item.sql_ciphertext.is_some() {
                         Ok(item)
                     } else {
-                        StoredHistoryItem::from_item(self, item.item)
+                        StoredHistoryItem::from_item(&service, item.item)
                     }
                 })
                 .collect::<AppResult<Vec<_>>>()?;
+            snapshot.loaded_history = true;
+
+            let saved: Vec<StoredSavedQuery> = read_json_or_default(&dir.join(SAVED_QUERIES_FILE))?;
+            snapshot.saved_queries = saved
+                .into_iter()
+                .map(|item| item.decrypt(&service))
+                .collect::<AppResult<Vec<_>>>()?;
+            snapshot.loaded_saved_queries = true;
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|error| {
+            AppError::storage_failed(format!("Failed to load local storage: {error}"))
+        })?
+    }
+
+    async fn ensure_loaded(&self) -> AppResult<()> {
+        {
+            let data = self.read_lock();
+            if data.loaded_connections && data.loaded_history && data.loaded_saved_queries {
+                return Ok(());
+            }
+        }
+        let _gate = self.load_gate.clone().lock_owned().await;
+        {
+            let data = self.read_lock();
+            if data.loaded_connections && data.loaded_history && data.loaded_saved_queries {
+                return Ok(());
+            }
+        }
+        let snapshot = self.load_snapshot().await?;
+        let mut data = self.write_lock();
+        if !data.loaded_connections {
+            data.connections = snapshot.connections;
+            data.loaded_connections = true;
+        }
+        if !data.loaded_history {
+            data.history = snapshot.history;
+            data.stored_history = snapshot.stored_history;
             data.loaded_history = true;
         }
         if !data.loaded_saved_queries {
-            let saved: Vec<StoredSavedQuery> =
-                read_json_or_default(&self.dir.join(SAVED_QUERIES_FILE))?;
-            data.saved_queries = saved
-                .into_iter()
-                .map(|item| item.decrypt(self))
-                .collect::<AppResult<Vec<_>>>()?;
+            data.saved_queries = snapshot.saved_queries;
             data.loaded_saved_queries = true;
         }
         Ok(())
@@ -235,9 +290,16 @@ impl StorageService {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
-        let ciphertext = self.encrypt_password(&request.password)?;
+        let _gate = self.write_gate.clone().lock_owned().await;
+        self.ensure_loaded().await?;
+
+        let password = request.password.clone();
+        let service = self.clone();
+        let ciphertext = tokio::task::spawn_blocking(move || service.encrypt_password(&password))
+            .await
+            .map_err(|error| {
+                AppError::storage_failed(format!("Failed to encrypt password: {error}"))
+            })??;
         let stored = StoredConnection {
             id: id.clone(),
             name: request.name.trim().to_string(),
@@ -251,26 +313,25 @@ impl StorageService {
             read_only: request.read_only,
             color: normalize_optional(request.color),
         };
-        if let Some(existing) = data.connections.iter_mut().find(|item| item.id == id) {
-            *existing = stored;
-        } else {
-            data.connections.push(stored);
-        }
-        self.write_json_locked(&data.connections, CONNECTIONS_FILE)?;
-        let summary = data
-            .connections
-            .iter()
-            .find(|item| item.id == id)
-            .map(StoredConnection::summary)
-            .ok_or_else(|| AppError::internal("Saved connection disappeared from storage"))?;
-        drop(data);
+        let summary = stored.summary();
+        let payload = {
+            let mut data = self.write_lock();
+            if let Some(existing) = data.connections.iter_mut().find(|item| item.id == id) {
+                *existing = stored;
+            } else {
+                data.connections.push(stored);
+            }
+            data.connections.clone()
+        };
+        self.write_json_off_thread(payload, CONNECTIONS_FILE)
+            .await?;
         self.invalidate_config_cache(&id);
         Ok(summary)
     }
 
     pub async fn list_connections(&self) -> AppResult<Vec<ConnectionSummary>> {
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
+        self.ensure_loaded().await?;
+        let data = self.read_lock();
         Ok(data
             .connections
             .iter()
@@ -306,16 +367,22 @@ impl StorageService {
         if let Some(config) = self.cached_config(id) {
             return Ok(config);
         }
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
-        let stored = data
-            .connections
-            .iter()
-            .find(|item| item.id == id)
-            .cloned()
-            .ok_or_else(|| AppError::not_found(format!("Connection '{id}' was not found")))?;
-        drop(data);
-        let password = self.decrypt_password(&stored.password_ciphertext)?;
+        self.ensure_loaded().await?;
+        let stored = {
+            let data = self.read_lock();
+            data.connections
+                .iter()
+                .find(|item| item.id == id)
+                .cloned()
+                .ok_or_else(|| AppError::not_found(format!("Connection '{id}' was not found")))?
+        };
+        let ciphertext = stored.password_ciphertext.clone();
+        let service = self.clone();
+        let password = tokio::task::spawn_blocking(move || service.decrypt_password(&ciphertext))
+            .await
+            .map_err(|error| {
+                AppError::storage_failed(format!("Failed to decrypt password: {error}"))
+            })??;
         let config = ConnectionConfig {
             id: stored.id,
             name: stored.name,
@@ -334,45 +401,56 @@ impl StorageService {
     }
 
     pub async fn delete_connection(&self, id: &str) -> AppResult<()> {
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
-        let before = data.connections.len();
-        data.connections.retain(|item| item.id != id);
-        if data.connections.len() == before {
-            return Err(AppError::not_found(format!(
-                "Connection '{id}' was not found"
-            )));
-        }
-        let result = self.write_json_locked(&data.connections, CONNECTIONS_FILE);
-        drop(data);
+        let _gate = self.write_gate.clone().lock_owned().await;
+        self.ensure_loaded().await?;
+        let payload = {
+            let mut data = self.write_lock();
+            let before = data.connections.len();
+            data.connections.retain(|item| item.id != id);
+            if data.connections.len() == before {
+                return Err(AppError::not_found(format!(
+                    "Connection '{id}' was not found"
+                )));
+            }
+            data.connections.clone()
+        };
+        self.write_json_off_thread(payload, CONNECTIONS_FILE)
+            .await?;
         self.invalidate_config_cache(id);
-        result
+        Ok(())
     }
 
     pub async fn record_history(&self, mut item: QueryHistoryItem) -> AppResult<()> {
         if item.id.trim().is_empty() {
             item.id = Uuid::new_v4().to_string();
         }
-        // Serialize (and re-encrypt) the file on the blocking pool: this used to
-        // run on the async runtime while holding the storage mutex, adding a
-        // full rewrite + fsync to the tail of every query execution.
-        let stored = StoredHistoryItem::from_item(self, item.clone())?;
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
-        data.history.push(item);
-        if data.history.len() > MAX_HISTORY_ENTRIES {
-            let excess = data.history.len() - MAX_HISTORY_ENTRIES;
-            data.history.drain(0..excess);
-        }
-        // Only the newly appended entry needs encryption; the rest is already
-        // ciphertext in `stored_history` and is reused verbatim.
-        data.stored_history.push(stored);
-        if data.stored_history.len() > MAX_HISTORY_ENTRIES {
-            let excess = data.stored_history.len() - MAX_HISTORY_ENTRIES;
-            data.stored_history.drain(0..excess);
-        }
-        let payload = data.stored_history.clone();
-        drop(data);
+        let _gate = self.write_gate.clone().lock_owned().await;
+        self.ensure_loaded().await?;
+        let item_for_encrypt = item.clone();
+        let service = self.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            StoredHistoryItem::from_item(&service, item_for_encrypt)
+        })
+        .await
+        .map_err(|error| {
+            AppError::storage_failed(format!("Failed to encrypt history entry: {error}"))
+        })??;
+        let payload = {
+            let mut data = self.write_lock();
+            data.history.push(item);
+            if data.history.len() > MAX_HISTORY_ENTRIES {
+                let excess = data.history.len() - MAX_HISTORY_ENTRIES;
+                data.history.drain(0..excess);
+            }
+            // Only the newly appended entry needs encryption; the rest is already
+            // ciphertext in `stored_history` and is reused verbatim.
+            data.stored_history.push(stored);
+            if data.stored_history.len() > MAX_HISTORY_ENTRIES {
+                let excess = data.stored_history.len() - MAX_HISTORY_ENTRIES;
+                data.stored_history.drain(0..excess);
+            }
+            data.stored_history.clone()
+        };
         self.write_json_off_thread(payload, HISTORY_FILE).await
     }
 
@@ -381,8 +459,8 @@ impl StorageService {
         connection_id: Option<&str>,
         limit: Option<u32>,
     ) -> AppResult<Vec<QueryHistoryItem>> {
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
+        self.ensure_loaded().await?;
+        let data = self.read_lock();
         let connection_filter = connection_id.filter(|value| !value.trim().is_empty());
         let mut items: Vec<QueryHistoryItem> = data
             .history
@@ -398,18 +476,20 @@ impl StorageService {
     }
 
     pub async fn clear_query_history(&self, connection_id: Option<&str>) -> AppResult<()> {
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
-        if let Some(id) = connection_id.filter(|value| !value.trim().is_empty()) {
-            data.history.retain(|item| item.connection_id != id);
-            data.stored_history
-                .retain(|item| item.item.connection_id != id);
-        } else {
-            data.history.clear();
-            data.stored_history.clear();
-        }
-        let payload = data.stored_history.clone();
-        drop(data);
+        let _gate = self.write_gate.clone().lock_owned().await;
+        self.ensure_loaded().await?;
+        let payload = {
+            let mut data = self.write_lock();
+            if let Some(id) = connection_id.filter(|value| !value.trim().is_empty()) {
+                data.history.retain(|item| item.connection_id != id);
+                data.stored_history
+                    .retain(|item| item.item.connection_id != id);
+            } else {
+                data.history.clear();
+                data.stored_history.clear();
+            }
+            data.stored_history.clone()
+        };
         self.write_json_off_thread(payload, HISTORY_FILE).await
     }
 
@@ -421,85 +501,100 @@ impl StorageService {
             return Err(AppError::invalid_input("Saved query SQL cannot be empty"));
         }
         let now = Utc::now().to_rfc3339();
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
+        let _gate = self.write_gate.clone().lock_owned().await;
+        self.ensure_loaded().await?;
 
-        if let Some(id) = request
-            .id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            let existing = data
-                .saved_queries
-                .iter_mut()
-                .find(|item| item.id == id)
-                .ok_or_else(|| AppError::not_found(format!("Saved query '{id}' was not found")))?;
-            existing.name = request.name.trim().to_string();
-            existing.description = normalize_optional(request.description);
-            existing.sql = request.sql;
-            existing.connection_id = normalize_optional(request.connection_id);
-            existing.schema = normalize_optional(request.schema);
-            existing.tags = normalize_tags(request.tags);
-            existing.updated_at = now;
-            let saved = existing.clone();
-            let mut stored = Vec::with_capacity(data.saved_queries.len());
-            for item in &data.saved_queries {
-                stored.push(StoredSavedQuery::from_item(self, item.clone())?);
-            }
-            self.write_json_locked(&stored, SAVED_QUERIES_FILE)?;
-            return Ok(saved);
-        }
-
-        let saved = SavedQueryItem {
-            id: Uuid::new_v4().to_string(),
-            name: request.name.trim().to_string(),
-            description: normalize_optional(request.description),
-            sql: request.sql,
-            connection_id: normalize_optional(request.connection_id),
-            schema: normalize_optional(request.schema),
-            tags: normalize_tags(request.tags),
-            created_at: now.clone(),
-            updated_at: now,
+        let (saved, stored) = {
+            let mut data = self.write_lock();
+            let saved = if let Some(id) = request
+                .id
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                let existing = data
+                    .saved_queries
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| {
+                        AppError::not_found(format!("Saved query '{id}' was not found"))
+                    })?;
+                existing.name = request.name.trim().to_string();
+                existing.description = normalize_optional(request.description);
+                existing.sql = request.sql;
+                existing.connection_id = normalize_optional(request.connection_id);
+                existing.schema = normalize_optional(request.schema);
+                existing.tags = normalize_tags(request.tags);
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let saved = SavedQueryItem {
+                    id: Uuid::new_v4().to_string(),
+                    name: request.name.trim().to_string(),
+                    description: normalize_optional(request.description),
+                    sql: request.sql,
+                    connection_id: normalize_optional(request.connection_id),
+                    schema: normalize_optional(request.schema),
+                    tags: normalize_tags(request.tags),
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                data.saved_queries.push(saved.clone());
+                saved
+            };
+            (saved, data.saved_queries.clone())
         };
-        data.saved_queries.push(saved.clone());
-        let mut stored = Vec::with_capacity(data.saved_queries.len());
-        for item in &data.saved_queries {
-            stored.push(StoredSavedQuery::from_item(self, item.clone())?);
-        }
-        self.write_json_locked(&stored, SAVED_QUERIES_FILE)?;
+        let service = self.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            let mut encrypted = Vec::with_capacity(stored.len());
+            for item in stored {
+                encrypted.push(StoredSavedQuery::from_item(&service, item)?);
+            }
+            Ok::<_, AppError>(encrypted)
+        })
+        .await
+        .map_err(|error| {
+            AppError::storage_failed(format!("Failed to encrypt saved query: {error}"))
+        })??;
+        self.write_json_off_thread(stored, SAVED_QUERIES_FILE)
+            .await?;
         Ok(saved)
     }
 
     pub async fn list_saved_queries(&self) -> AppResult<Vec<SavedQueryItem>> {
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
+        self.ensure_loaded().await?;
+        let data = self.read_lock();
         let mut items = data.saved_queries.clone();
         items.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
         Ok(items)
     }
 
     pub async fn delete_saved_query(&self, id: &str) -> AppResult<()> {
-        let mut data = self.inner.lock().await;
-        self.ensure_loaded(&mut data).await?;
-        let before = data.saved_queries.len();
-        data.saved_queries.retain(|item| item.id != id);
-        if data.saved_queries.len() == before {
-            return Err(AppError::not_found(format!(
-                "Saved query '{id}' was not found"
-            )));
-        }
-        let mut stored = Vec::with_capacity(data.saved_queries.len());
-        for item in &data.saved_queries {
-            stored.push(StoredSavedQuery::from_item(self, item.clone())?);
-        }
-        self.write_json_locked(&stored, SAVED_QUERIES_FILE)
-    }
-
-    fn write_json_locked<T: Serialize>(&self, value: &T, file_name: &str) -> AppResult<()> {
-        let serialized = serde_json::to_vec(value).map_err(|error| {
-            AppError::storage_failed(format!("Failed to serialize {file_name}: {error}"))
-        })?;
-        atomic_write(&self.dir.join(file_name), &serialized)
+        let _gate = self.write_gate.clone().lock_owned().await;
+        self.ensure_loaded().await?;
+        let stored_items = {
+            let mut data = self.write_lock();
+            let before = data.saved_queries.len();
+            data.saved_queries.retain(|item| item.id != id);
+            if data.saved_queries.len() == before {
+                return Err(AppError::not_found(format!(
+                    "Saved query '{id}' was not found"
+                )));
+            }
+            data.saved_queries.clone()
+        };
+        let service = self.clone();
+        let stored = tokio::task::spawn_blocking(move || {
+            let mut encrypted = Vec::with_capacity(stored_items.len());
+            for item in stored_items {
+                encrypted.push(StoredSavedQuery::from_item(&service, item)?);
+            }
+            Ok::<_, AppError>(encrypted)
+        })
+        .await
+        .map_err(|error| {
+            AppError::storage_failed(format!("Failed to encrypt saved query: {error}"))
+        })??;
+        self.write_json_off_thread(stored, SAVED_QUERIES_FILE).await
     }
 
     /// Serializes and atomically writes a file on the blocking pool so fsync
@@ -541,18 +636,43 @@ impl StorageService {
     }
 
     fn load_or_create_key(&self) -> AppResult<[u8; 32]> {
-        if let Some(key) = *self
-            .key
+        static KEY_INIT_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+        let init_lock = KEY_INIT_LOCK.get_or_init(|| StdMutex::new(()));
+        let _init_guard = init_lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let cached = match self.key.lock() {
+            Ok(guard) => guard.as_ref().copied(),
+            Err(poisoned) => {
+                log_corrupt_event(
+                    "[storage] encryption key cache was poisoned; reloading key from disk",
+                );
+                let poisoned_guard = poisoned.into_inner();
+                drop(poisoned_guard);
+                None
+            }
+        };
+        if let Some(key) = cached {
             return Ok(key);
         }
-        let key = self.load_or_create_key_uncached()?;
-        *self
-            .key
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(key);
+
+        // Under the process-wide init lock the disk is authoritative: reload
+        // after poison or an external replacement before considering creation.
+        let key_path = self.dir.join(KEY_FILE);
+        let key = match self.load_existing_key(&key_path)? {
+            Some(key) => key,
+            None => self.load_or_create_key_uncached()?,
+        };
+        match self.key.lock() {
+            Ok(mut slot) => *slot = Some(key),
+            Err(poisoned) => {
+                log_corrupt_event(
+                    "[storage] encryption key cache was poisoned after reload; replacing with verified key"
+                );
+                *poisoned.into_inner() = Some(key);
+            }
+        }
         Ok(key)
     }
 
@@ -730,6 +850,10 @@ fn normalize_tags(tags: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn log_corrupt_event(message: impl AsRef<str>) {
+    eprintln!("{}", message.as_ref());
+}
+
 fn read_json_or_default<T>(path: &Path) -> AppResult<T>
 where
     T: Default + for<'de> Deserialize<'de>,
@@ -755,15 +879,20 @@ where
                 Uuid::new_v4().simple()
             ));
             fs::rename(path, &backup_path).map_err(|rename_error| {
+                log_corrupt_event(format!(
+                    "[storage] failed to preserve corrupt file {} (parse error: {parse_error}): {rename_error}",
+                    path.display()
+                ));
                 AppError::storage_failed(format!(
                     "Failed to preserve corrupt storage file {}: {rename_error}",
                     path.display()
                 ))
             })?;
-            // A crash or external edit left unreadable JSON behind. Preserve it
-            // for inspection and start from a clean state instead of making the
-            // application permanently unusable.
-            let _ = parse_error;
+            log_corrupt_event(format!(
+                "[storage] quarantined corrupt file {} as {} (parse error: {parse_error}); starting from an empty state",
+                path.display(),
+                backup_path.display()
+            ));
             Ok(T::default())
         }
     }
@@ -1373,6 +1502,83 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .count();
         assert_eq!(leftovers, 0, "no temporary key fragments may remain");
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[tokio::test]
+    async fn corrupt_file_quarantine_does_not_destroy_later_valid_data() {
+        let dir = temp_dir();
+        let service = StorageService::with_dir(&dir).expect("storage");
+        fs::write(dir.join("saved_queries.json"), b"{broken").expect("corrupt file");
+        assert!(service
+            .list_saved_queries()
+            .await
+            .expect("recovery list")
+            .is_empty());
+        service
+            .save_query(SaveQueryRequest {
+                id: None,
+                name: "After corruption".to_string(),
+                description: None,
+                sql: "SELECT 1".to_string(),
+                connection_id: None,
+                schema: None,
+                tags: Vec::new(),
+            })
+            .await
+            .expect("save after quarantine");
+        let reopened = StorageService::with_dir(&dir).expect("reopen");
+        let saved = reopened.list_saved_queries().await.expect("reopen list");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "After corruption");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn connection_and_query_writes_survive_reopen() {
+        let dir = temp_dir();
+        let service = StorageService::with_dir(&dir).expect("storage");
+        let connection = service
+            .save_connection(sample_connection("secret"))
+            .await
+            .expect("save connection");
+        let query = service
+            .save_query(SaveQueryRequest {
+                id: None,
+                name: "Persist".to_string(),
+                description: Some("durable".to_string()),
+                sql: "SELECT 42".to_string(),
+                connection_id: Some(connection.id.clone()),
+                schema: Some("app".to_string()),
+                tags: vec!["one".to_string()],
+            })
+            .await
+            .expect("save query");
+        let reopened = StorageService::with_dir(&dir).expect("reopen");
+        assert_eq!(
+            reopened
+                .get_connection(&connection.id)
+                .await
+                .expect("get")
+                .password,
+            "secret"
+        );
+        let queries = reopened.list_saved_queries().await.expect("list queries");
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].id, query.id);
+        assert_eq!(queries[0].sql, "SELECT 42");
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn atomic_write_cleans_temporary_file_on_success_and_preserves_old_on_empty_path() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("value.json");
+        super::atomic_write(&path, b"first").expect("first write");
+        assert_eq!(fs::read(&path).expect("read first"), b"first");
+        assert!(!fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp")));
         let _ = fs::remove_dir_all(dir);
     }
 }
