@@ -12,9 +12,9 @@ use mysql_async::Column;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
 
-use crate::connection::{ActiveQueryRegistry, ConnectionManager};
+use crate::connection::{discard_conn, ActiveQueryRegistry, ConnectionManager};
 use crate::error::{AppError, AppResult};
-use crate::mysql_codec::{attach_column_comments, decode_row, map_mysql_error};
+use crate::mysql_codec::{attach_column_comments_for_connection, decode_row, map_mysql_error};
 use crate::types::{
     MultiQueryRequest, MultiQueryResponse, QueryColumn, QueryHistoryItem, QueryResultSet,
 };
@@ -28,6 +28,10 @@ const MAX_MAX_ROWS: u32 = 1_000_000;
 /// megabytes. Result sets are additionally truncated once the decoded payload
 /// exceeds this budget so one query can never exhaust the process.
 const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+/// Total decoded payload allowed across every statement of one script. A
+/// 20-statement script must not multiply a 64 MiB per-result ceiling into
+/// multi-gigabyte process memory pressure.
+pub const MAX_MULTI_QUERY_BYTES: usize = 64 * 1024 * 1024;
 const MYSQL_ERR_INTERRUPTED: u32 = 1317;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,9 +259,12 @@ pub fn is_read_only_statement(statement: &str) -> bool {
 /// `split_sql_statements` use this directly instead of paying for a second
 /// full scan of the script.
 pub fn single_statement_is_read_only(statement: &str) -> bool {
-    // `split_sql_statements` already rejects stacked statements, so a single
-    // trailing semicolon is just punctuation. Rejecting it made `SELECT 1;` —
-    // the most common way to write a query — unusable on read-only profiles.
+    // Check before stripping leading comments: `/*!50000 ... */` starts with a
+    // comment delimiter but is executed by MySQL, and must never become an
+    // empty harmless statement.
+    if contains_mysql_executable_comment(statement) {
+        return false;
+    }
     let trimmed = strip_leading_comments(statement)
         .trim()
         .trim_end_matches(';')
@@ -266,14 +273,19 @@ pub fn single_statement_is_read_only(statement: &str) -> bool {
         return true;
     }
     let upper = strip_sql_literals_and_comments(trimmed).to_ascii_uppercase();
-    if upper.contains("INTO OUTFILE")
-        || upper.contains("INTO DUMPFILE")
-        || upper.contains("FOR UPDATE")
-        || upper.contains("LOCK IN SHARE MODE")
-    {
+    if upper.is_empty() {
+        return false;
+    }
+    // `;` in the stripped text means stacked statements, even if the caller
+    // supplied an unsplit string. A single trailing semicolon was removed
+    // above and is harmless punctuation.
+    if upper.contains(';') {
         return false;
     }
     let mut keyword_source = trimmed;
+    // Parenthesized SELECTs are valid MySQL read queries. Only skip a leading
+    // run of opening parens; anything containing syntax that changes statement
+    // kind still has to pass the token checks below.
     while let Some(rest) = keyword_source.strip_prefix('(') {
         keyword_source = rest.trim_start();
     }
@@ -282,59 +294,196 @@ pub fn single_statement_is_read_only(statement: &str) -> bool {
         .take_while(|character| character.is_ascii_alphabetic() || *character == '_')
         .collect::<String>()
         .to_ascii_uppercase();
-    let allowed = matches!(
-        keyword.as_str(),
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN"
-    );
-    if allowed {
-        if matches!(keyword.as_str(), "SHOW" | "DESCRIBE" | "DESC") {
-            return true;
-        }
-        // Even a SELECT/EXPLAIN prefix can smuggle a write-bearing statement
-        // through comments, subqueries, EXPLAIN ANALYZE, or INTO clauses.
-        let write_keywords = [
-            "INSERT",
-            "UPDATE",
-            "DELETE",
-            "REPLACE",
-            "CREATE",
-            "DROP",
-            "ALTER",
-            "TRUNCATE",
-            "GRANT",
-            "REVOKE",
-            "CALL",
-            "LOAD",
-            "LOCK",
-            "UNLOCK",
-            "KILL",
-            "FLUSH",
-            "RESET",
-            "RENAME",
-            "REPAIR",
-            "OPTIMIZE",
-            "ANALYZE",
-            "PREPARE",
-            "EXECUTE",
-            "DEALLOCATE",
-            "INTO",
-        ];
-        let tokens = upper
-            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-            .filter(|token| !token.is_empty())
-            .collect::<Vec<_>>();
-        if write_keywords
-            .iter()
-            .any(|keyword| tokens.contains(keyword))
-        {
-            return false;
-        }
-        return true;
+    if keyword.is_empty()
+        || !keyword_source
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
+    {
+        return false;
     }
-    if keyword == "WITH" {
-        return with_statement_is_read_only(trimmed);
+    if keyword == "SHOW" || keyword == "DESCRIBE" || keyword == "DESC" {
+        // SHOW/DESC metadata syntax is narrow. Reject write/execution verbs
+        // even if a crafted statement tries to smuggle one into an option.
+        return !contains_forbidden_metadata_fragment(&upper);
+    }
+    if contains_forbidden_read_only_fragment(&upper) {
+        return false;
+    }
+    match keyword.as_str() {
+        "SELECT" | "EXPLAIN" | "VALUES" | "TABLE" => {
+            validate_keyword_statement_body(&keyword, &upper)
+        }
+        "WITH" => with_statement_is_read_only(trimmed),
+        _ => false,
+    }
+}
+
+fn contains_mysql_executable_comment(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut index = 0usize;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        if let Some(delimiter) = quote {
+            if bytes[index] == delimiter {
+                if bytes.get(index + 1) == Some(&delimiter) {
+                    index += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match bytes[index] {
+            b'\'' | b'"' | b'`' => quote = Some(bytes[index]),
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                // Only `/*!` (executable version comments) and `/*+` (optimizer
+                // hints) are special. Ordinary `/* comments */` are handled by
+                // the strip function, which intentionally leaves strings alone.
+                if bytes
+                    .get(index + 2)
+                    .is_some_and(|next| matches!(next, b'!' | b'+'))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
     }
     false
+}
+
+fn contains_forbidden_read_only_fragment(upper: &str) -> bool {
+    // Clause checks use token boundaries to avoid matching a harmless string
+    // identifier, while the lock/into forms are also checked as exact phrases.
+    let tokens: Vec<&str> = upper
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    let has = |keyword: &str| tokens.contains(&keyword);
+    let has_pair = |first: &str, second: &str| {
+        tokens
+            .windows(2)
+            .any(|pair| pair[0] == first && pair[1] == second)
+    };
+    let has_triple = |first: &str, second: &str, third: &str| {
+        tokens
+            .windows(3)
+            .any(|triple| triple[0] == first && triple[1] == second && triple[2] == third)
+    };
+    if has_pair("FOR", "SHARE")
+        || has_pair("FOR", "UPDATE")
+        || has_triple("LOCK", "IN", "SHARE")
+        || has_triple("IN", "SHARE", "MODE")
+        || has_pair("INTO", "OUTFILE")
+        || has_pair("INTO", "DUMPFILE")
+        || has("INTO")
+    {
+        return true;
+    }
+    let forbidden = [
+        "CALL",
+        "DO",
+        "HANDLER",
+        "LOAD",
+        "LOAD_FILE",
+        "SET",
+        "LOCK",
+        "UNLOCK",
+        "FLUSH",
+        "KILL",
+        "PREPARE",
+        "EXECUTE",
+        "DEALLOCATE",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "REPLACE",
+        "CREATE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "GRANT",
+        "REVOKE",
+        "RESET",
+        "RENAME",
+        "REPAIR",
+        "OPTIMIZE",
+        "XA",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "SLEEP",
+        "BENCHMARK",
+        "GET_LOCK",
+        "RELEASE_LOCK",
+        "RELEASE_ALL_LOCKS",
+        "IS_FREE_LOCK",
+        "IS_USED_LOCK",
+        "MASTER_POS_WAIT",
+        "SOURCE_POS_WAIT",
+        "WAIT_FOR_EXECUTED_GTID_SET",
+        "LAST_INSERT_ID",
+        "PROCEDURE",
+    ];
+    forbidden.iter().any(|keyword| has(keyword))
+}
+
+fn contains_forbidden_metadata_fragment(upper: &str) -> bool {
+    let tokens: Vec<&str> = upper
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    let has = |keyword: &str| tokens.contains(&keyword);
+    let has_pair = |first: &str, second: &str| {
+        tokens
+            .windows(2)
+            .any(|pair| pair[0] == first && pair[1] == second)
+    };
+    has("INTO")
+        || has("CALL")
+        || has("DO")
+        || has("HANDLER")
+        || has("LOAD")
+        || has("SET")
+        || has("LOCK")
+        || has("UNLOCK")
+        || has("FLUSH")
+        || has("KILL")
+        || has("PREPARE")
+        || has("EXECUTE")
+        || has("DEALLOCATE")
+        || has_pair("FOR", "SHARE")
+        || has_pair("FOR", "UPDATE")
+}
+
+fn validate_keyword_statement_body(keyword: &str, upper: &str) -> bool {
+    let tokens: Vec<&str> = upper
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    match keyword {
+        "EXPLAIN" => {
+            let analyze_index = tokens.iter().position(|&token| token == "ANALYZE");
+            let explained = tokens
+                .iter()
+                .skip(analyze_index.map_or(1, |index| index + 1))
+                .find(|&&token| {
+                    !matches!(
+                        token,
+                        "EXTENDED" | "PARTITIONS" | "FORMAT" | "JSON" | "TRADITIONAL" | "TREE"
+                    )
+                })
+                .copied();
+            matches!(explained, Some("SELECT" | "TABLE" | "VALUES" | "WITH"))
+                || (analyze_index.is_none() && explained == Some("SHOW"))
+        }
+        "SELECT" | "VALUES" | "TABLE" => true,
+        _ => false,
+    }
 }
 
 fn strip_sql_literals_and_comments(sql: &str) -> String {
@@ -402,54 +551,73 @@ fn strip_sql_literals_and_comments(sql: &str) -> String {
 }
 
 fn with_statement_is_read_only(statement: &str) -> bool {
+    if contains_mysql_executable_comment(statement) {
+        return false;
+    }
     let upper = strip_sql_literals_and_comments(statement).to_ascii_uppercase();
-    if upper.contains("INTO OUTFILE")
-        || upper.contains("INTO DUMPFILE")
-        || upper.contains("FOR UPDATE")
-        || upper.contains("LOCK IN SHARE MODE")
-    {
+    if upper.contains(';') || contains_forbidden_read_only_fragment(&upper) {
         return false;
     }
-    let has_write_keyword = |keyword: &str| {
-        upper
-            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-            .any(|token| token == keyword)
-    };
-    let write_keywords = [
-        "INSERT",
-        "UPDATE",
-        "DELETE",
-        "REPLACE",
-        "CREATE",
-        "DROP",
-        "ALTER",
-        "TRUNCATE",
-        "GRANT",
-        "REVOKE",
-        "CALL",
-        "LOAD",
-        "HANDLER",
-        "LOCK",
-        "UNLOCK",
-        "KILL",
-        "FLUSH",
-        "RESET",
-        "RENAME",
-        "REPAIR",
-        "OPTIMIZE",
-        "ANALYZE",
-        "PREPARE",
-        "EXECUTE",
-        "DEALLOCATE",
-        "INTO",
-    ];
-    if write_keywords
-        .iter()
-        .any(|keyword| has_write_keyword(keyword))
-    {
-        return false;
+    // A CTE expression is `WITH [RECURSIVE] name [(cols)] AS (...)` optionally
+    // followed by `, name AS (...)`. Track top-level parentheses and only
+    // inspect the token that follows the final CTE's closed body.
+    let chars: Vec<char> = upper.chars().collect();
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    let mut saw_with = false;
+    let mut saw_cte_body = false;
+    let mut tail_tokens = Vec::new();
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '(' {
+            depth = depth.saturating_add(1);
+            index += 1;
+            continue;
+        }
+        if character == ')' {
+            depth = depth.saturating_sub(1);
+            index += 1;
+            if depth == 0 && saw_with {
+                saw_cte_body = true;
+            }
+            continue;
+        }
+        if character.is_ascii_alphanumeric() || character == '_' {
+            let start = index;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
+            {
+                index += 1;
+            }
+            let token: String = chars[start..index].iter().collect();
+            if depth == 0 {
+                if !saw_with {
+                    if token != "WITH" {
+                        return false;
+                    }
+                    saw_with = true;
+                } else if saw_cte_body {
+                    // We are after at least one CTE body closed. A comma starts
+                    // another CTE; any other token is the final statement head.
+                    if token == "AS" || token == "NOT" || token == "MATERIALIZED" {
+                        saw_cte_body = false;
+                        continue;
+                    }
+                    tail_tokens.push(token);
+                    if tail_tokens.len() == 1 {
+                        return matches!(tail_tokens[0].as_str(), "SELECT" | "TABLE" | "VALUES");
+                    }
+                }
+            }
+            continue;
+        }
+        if depth == 0 && saw_cte_body && character == ',' {
+            // Next CTE definition; stop treating subsequent parens as a tail.
+            saw_cte_body = false;
+        }
+        index += 1;
     }
-    upper.contains("SELECT") || upper.contains("SHOW")
+    false
 }
 
 /// Validates a user-supplied table-data WHERE predicate. The predicate must be
@@ -514,7 +682,17 @@ pub fn validate_where_predicate(clause: &str) -> AppResult<()> {
             "WHERE predicate contains an unterminated quote",
         ));
     }
+    if contains_mysql_executable_comment(trimmed) {
+        return Err(AppError::invalid_input(
+            "WHERE predicate cannot contain executable MySQL comments",
+        ));
+    }
     let upper = strip_sql_literals_and_comments(trimmed).to_ascii_uppercase();
+    if contains_forbidden_read_only_fragment(&upper) {
+        return Err(AppError::invalid_input(
+            "WHERE predicate contains a forbidden read-only fragment",
+        ));
+    }
     let dangerous = [
         "INTO OUTFILE",
         "INTO DUMPFILE",
@@ -566,8 +744,40 @@ pub fn validate_where_predicate(clause: &str) -> AppResult<()> {
 }
 
 #[derive(Debug, Clone)]
+struct ResultMemoryBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl ResultMemoryBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    fn try_consume(&mut self, bytes: usize) -> bool {
+        let Some(next) = self.used.checked_add(bytes) else {
+            return false;
+        };
+        if next > self.limit {
+            return false;
+        }
+        self.used = next;
+        true
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.used >= self.limit
+    }
+}
+
+#[derive(Debug, Clone)]
 struct StatementOutcome {
     result: QueryResultSet,
+    bytes_used: usize,
 }
 
 fn map_query_error(
@@ -590,8 +800,10 @@ async fn execute_single_statement(
     conn: &mut mysql_async::Conn,
     registry: &ActiveQueryRegistry,
     query_id: &str,
+    connection_id: &str,
     statement: &str,
     max_rows: u64,
+    byte_budget: usize,
 ) -> AppResult<StatementOutcome> {
     if registry.is_cancelled(query_id) {
         return Err(AppError::query_cancelled("Query was cancelled by the user"));
@@ -613,6 +825,7 @@ async fn execute_single_statement(
         .collect::<Vec<_>>();
     let mut rows: Vec<Vec<crate::types::CellValue>> = Vec::new();
     let mut truncated = false;
+    let mut truncated_by_budget = false;
     let mut result_bytes = 0usize;
 
     if !columns.is_empty() {
@@ -630,7 +843,13 @@ async fn execute_single_statement(
                 break;
             }
             let decoded = decode_row(&row);
-            result_bytes = result_bytes.saturating_add(approximate_row_bytes(&decoded));
+            let row_bytes = approximate_row_bytes(&decoded);
+            if result_bytes.saturating_add(row_bytes) > byte_budget {
+                truncated = true;
+                truncated_by_budget = true;
+                break;
+            }
+            result_bytes = result_bytes.saturating_add(row_bytes);
             rows.push(decoded);
             if result_bytes >= MAX_RESULT_BYTES {
                 truncated = true;
@@ -655,10 +874,22 @@ async fn execute_single_statement(
     // not be masked by that cleanup error.
     let _ = result.drop_result().await;
     if !columns.is_empty() {
-        attach_column_comments(conn, &wire_columns, &mut columns).await?;
+        attach_column_comments_for_connection(connection_id, conn, &wire_columns, &mut columns)
+            .await?;
     }
     let execution_time_ms = started.elapsed().as_millis() as u64;
     let row_count = rows.len() as u64;
+    let mut warnings = if warnings == 0 {
+        Vec::new()
+    } else {
+        vec![format!("{warnings} warning(s) reported by MySQL")]
+    };
+    if truncated_by_budget {
+        warnings.push(format!(
+            "Result set truncated to stay within the {}-byte multi-statement memory budget",
+            MAX_MULTI_QUERY_BYTES
+        ));
+    }
     Ok(StatementOutcome {
         result: QueryResultSet {
             columns,
@@ -667,14 +898,11 @@ async fn execute_single_statement(
             affected_rows,
             last_insert_id,
             execution_time_ms,
-            warnings: if warnings == 0 {
-                Vec::new()
-            } else {
-                vec![format!("{warnings} warning(s) reported by MySQL")]
-            },
+            warnings,
             statement: Some(statement.to_string()),
             truncated,
         },
+        bytes_used: result_bytes,
     })
 }
 
@@ -711,6 +939,40 @@ impl Drop for QueryGuard {
     fn drop(&mut self) {
         self.registry.unregister(&self.query_id);
     }
+}
+
+/// Applies the session-level read-only safety boundary for read-only
+/// profiles. `SET SESSION TRANSACTION READ ONLY` is used rather than opening a
+/// long-lived transaction: metadata statements (SHOW/DESCRIBE/EXPLAIN) remain
+/// usable, MySQL's session mode rejects writes on servers that support it, and
+/// the pool's `COM_RESET_CONNECTION` plus setup commands reset the session on
+/// the way back to the pool. If the server rejects the session boundary, the
+/// query fails closed rather than falling back to the client-side classifier.
+async fn apply_read_only_session_boundary(
+    conn: &mut mysql_async::Conn,
+    registry: &ActiveQueryRegistry,
+    query_id: &str,
+) -> AppResult<()> {
+    conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+        .await
+        .map_err(|error| {
+            let mapped = map_query_error(error, registry, query_id);
+            AppError::connection_failed(
+                format!(
+                    "Unable to establish the MySQL read-only session boundary: {}",
+                    mapped.message()
+                ),
+                mapped.mysql_errno(),
+                mapped.sql_state().map(str::to_string),
+            )
+        })
+}
+
+fn statement_has_following(statements: &[String], statement: &String) -> bool {
+    statements
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, statement))
+        .is_some_and(|index| index + 1 < statements.len())
 }
 
 pub async fn execute_multi_query_on(
@@ -765,56 +1027,168 @@ pub async fn execute_multi_query_on(
         request.connection_id.clone(),
         mysql_conn_id,
     );
+    let mut discard_connection = false;
+    let mut primary_error: Option<AppError> = None;
+    let mut results: Vec<QueryResultSet> = Vec::with_capacity(statements.len());
+    let mut result_budget = ResultMemoryBudget::new(MAX_MULTI_QUERY_BYTES);
+    let timeout_ms = request.timeout_ms.filter(|value| *value > 0);
 
-    if let Some(database) = request
-        .schema
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        let quoted = crate::mysql_codec::quote_ident(database)?;
-        conn.query_drop(format!("USE {quoted}"))
-            .await
-            .map_err(|error| map_query_error(error, &registry, &request.query_id))?;
+    if config.read_only {
+        let boundary = apply_read_only_session_boundary(&mut conn, &registry, &request.query_id);
+        let boundary_result = match timeout_ms {
+            Some(ms) => match timeout(Duration::from_millis(ms), boundary).await {
+                Ok(result) => result,
+                Err(_) => Err(AppError::query_cancelled(
+                    "Read-only session setup timed out",
+                )),
+            },
+            None => boundary.await,
+        };
+        if let Err(error) = boundary_result {
+            discard_connection = true;
+            primary_error = Some(error);
+        }
     }
 
-    let timeout_ms = request.timeout_ms.filter(|value| *value > 0);
-    let mut results = Vec::with_capacity(statements.len());
-    let mut primary_error: Option<AppError> = None;
-
-    for statement in &statements {
-        if registry.is_cancelled(&request.query_id) {
-            primary_error = Some(AppError::query_cancelled("Query was cancelled by the user"));
-            break;
-        }
-        let max_rows = effective_max_rows(request.max_rows, statement);
-        let execution =
-            execute_single_statement(&mut conn, &registry, &request.query_id, statement, max_rows);
-        let outcome = match timeout_ms {
-            Some(ms) => match timeout(Duration::from_millis(ms), execution).await {
-                Ok(result) => result,
-                Err(_) => {
-                    let _ = manager
-                        .kill_query(&request.connection_id, mysql_conn_id)
-                        .await;
-                    Err(AppError::query_cancelled(
-                        "Query timed out and was cancelled",
-                    ))
+    if primary_error.is_none() {
+        if let Some(database) = request
+            .schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            match crate::mysql_codec::quote_ident(database) {
+                Ok(quoted) => {
+                    let use_query = async {
+                        conn.query_drop(format!("USE {quoted}"))
+                            .await
+                            .map_err(|error| map_query_error(error, &registry, &request.query_id))
+                    };
+                    let use_result = match timeout_ms {
+                        Some(ms) => match timeout(Duration::from_millis(ms), use_query).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                discard_connection = true;
+                                primary_error =
+                                    Some(AppError::query_cancelled("Schema selection timed out"));
+                                Ok(())
+                            }
+                        },
+                        None => use_query.await,
+                    };
+                    if let Err(error) = use_result {
+                        discard_connection = true;
+                        primary_error = Some(error);
+                    }
                 }
-            },
-            None => execution.await,
-        };
-        match outcome {
-            Ok(outcome) => results.push(outcome.result),
-            Err(error) => {
-                if matches!(error, AppError::QueryCancelled(_)) {
-                    let _ = manager
-                        .kill_query(&request.connection_id, mysql_conn_id)
-                        .await;
+                Err(error) => {
+                    primary_error = Some(error);
                 }
-                primary_error = Some(error);
-                break;
             }
         }
+    }
+
+    if primary_error.is_none() {
+        for statement in &statements {
+            if registry.is_cancelled(&request.query_id) {
+                primary_error = Some(AppError::query_cancelled("Query was cancelled by the user"));
+                break;
+            }
+            let remaining_budget = result_budget.remaining();
+            if remaining_budget == 0 {
+                // No result can fit: stop before touching the server and mark
+                // the last delivered result only if it was truncated by the
+                // shared budget. If there are no delivered results, report a
+                // clear cancellation-style resource error instead of claiming
+                // success with an empty response.
+                if let Some(last) = results.last_mut() {
+                    last.truncated = true;
+                    last.warnings.push(format!(
+                        "Remaining statements were skipped after the {}-byte multi-statement memory budget was exhausted",
+                        MAX_MULTI_QUERY_BYTES
+                    ));
+                    break;
+                }
+                primary_error = Some(AppError::query_failed(
+                    "Multi-statement memory budget was exhausted before any result could be read",
+                    None,
+                    None,
+                ));
+                break;
+            }
+            let max_rows = effective_max_rows(request.max_rows, statement);
+            let execution = execute_single_statement(
+                &mut conn,
+                &registry,
+                &request.query_id,
+                &request.connection_id,
+                statement,
+                max_rows,
+                remaining_budget,
+            );
+            let outcome = match timeout_ms {
+                Some(ms) => match timeout(Duration::from_millis(ms), execution).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        discard_connection = true;
+                        // The common QueryCancelled branch below sends KILL
+                        // once and then routes the connection through
+                        // discard_conn so the abandoned stream never returns
+                        // to the pool.
+                        Err(AppError::query_cancelled(
+                            "Query timed out and was cancelled",
+                        ))
+                    }
+                },
+                None => execution.await,
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if !result_budget.try_consume(outcome.bytes_used) {
+                        primary_error = Some(AppError::query_failed(
+                            "Multi-statement memory budget was exceeded before results could be retained",
+                            None,
+                            None,
+                        ));
+                        break;
+                    }
+                    results.push(outcome.result);
+                    if result_budget.is_exhausted() {
+                        let has_more = statement_has_following(&statements, statement);
+                        if has_more {
+                            if let Some(last) = results.last_mut() {
+                                last.truncated = true;
+                                last.warnings.push(format!(
+                                    "Further statements were skipped after the {}-byte multi-statement memory budget was exhausted",
+                                    MAX_MULTI_QUERY_BYTES
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                }
+                Err(error) => {
+                    discard_connection = true;
+                    if matches!(error, AppError::QueryCancelled(_)) {
+                        let _ = manager
+                            .kill_query(&request.connection_id, mysql_conn_id)
+                            .await;
+                    }
+                    primary_error = Some(error);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Any error path (timeout, user cancellation, IO/protocol failure, or a
+    // statement error after a possibly partial result stream) must not return
+    // the original connection to the pool. Explicitly disconnect it with a
+    // hard deadline; only a fully successful script can return cleanly.
+    if discard_connection || primary_error.is_some() {
+        discard_conn(conn).await;
+    } else {
+        drop(conn);
     }
 
     let total_execution_time_ms = started_all.elapsed().as_millis() as u64;
@@ -1088,5 +1462,111 @@ mod tests {
             effective_max_rows(Some(250), "SELECT * FROM users LIMIT 5000"),
             250
         );
+    }
+    #[test]
+    fn rejects_executable_comments_optimizer_hints_and_lock_variants() {
+        for unsafe_sql in [
+            "/*!50000 SELECT * FROM users INTO OUTFILE '/tmp/x' */",
+            "SELECT /*!50000 * FROM users */ 1",
+            "SELECT /*+ NO_INDEX(t idx) */ * FROM users",
+            "SELECT * FROM users FOR SHARE",
+            "SELECT * FROM users FOR UPDATE NOWAIT",
+            "SELECT * FROM users LOCK IN SHARE MODE",
+            "SELECT * FROM users INTO @captured",
+            "SELECT GET_LOCK('opencat', 30)",
+            "SELECT SLEEP(30)",
+            "SELECT LOAD_FILE('/etc/passwd')",
+            "SELECT BENCHMARK(1000000, MD5('x'))",
+            "SELECT RELEASE_LOCK('opencat')",
+            "SHOW TABLES LIKE 'users' FOR UPDATE",
+            "DO 1",
+            "DEALLOCATE PREPARE stmt",
+            "CALL dangerous_proc()",
+            "DO SLEEP(30)",
+            "HANDLER users OPEN",
+            "LOAD DATA INFILE '/tmp/x' INTO TABLE users",
+            "SET SESSION read_only = 0",
+            "LOCK TABLES users WRITE",
+            "UNLOCK TABLES",
+            "FLUSH PRIVILEGES",
+            "KILL QUERY 12",
+            "PREPARE stmt FROM 'DELETE FROM users'",
+            "EXECUTE stmt",
+            "DEALLOCATE PREPARE stmt",
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "WITH recent AS (SELECT id FROM users) UPDATE users SET status = 'x'",
+            "SELECT 1; SELECT 2",
+        ] {
+            assert!(
+                !is_read_only_statement(unsafe_sql),
+                "expected statement to be rejected: {unsafe_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_metadata_and_read_only_forms_but_not_fake_ones() {
+        for safe_sql in [
+            "SHOW CREATE TABLE users",
+            "DESCRIBE users",
+            "DESC users",
+            "EXPLAIN SELECT * FROM users",
+            "EXPLAIN FORMAT=JSON SELECT * FROM users",
+            "SELECT '/*!50000 DELETE */' AS harmless",
+            "SELECT `update` FROM `set` WHERE id = 1",
+            "VALUES ROW(1, 2)",
+            "TABLE users",
+            "(SELECT 1) UNION (SELECT 2)",
+            "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a JOIN b",
+            "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 3) SELECT * FROM nums",
+        ] {
+            assert!(
+                is_read_only_statement(safe_sql),
+                "expected statement to be read-only: {safe_sql}"
+            );
+        }
+        for unsafe_sql in [
+            "EXPLAIN DELETE FROM users",
+            "EXPLAIN ANALYZE UPDATE users SET name = 'x'",
+            "WITH changed AS (SELECT id FROM users) DELETE FROM users WHERE id IN (SELECT id FROM changed)",
+            "WITH changed AS (SELECT id FROM users) SELECT * FROM changed FOR SHARE",
+            "SHOW TABLES; DELETE FROM users",
+        ] {
+            assert!(
+                !is_read_only_statement(unsafe_sql),
+                "expected statement to be rejected: {unsafe_sql}"
+            );
+        }
+        assert!(is_read_only_statement(
+            "EXPLAIN ANALYZE SELECT * FROM users"
+        ));
+        assert!(is_read_only_statement(
+            "EXPLAIN FORMAT=JSON ANALYZE SELECT * FROM users"
+        ));
+        assert!(is_read_only_statement(
+            "EXPLAIN ANALYZE WITH x AS (SELECT 1) SELECT * FROM x"
+        ));
+        assert!(validate_where_predicate("id = 1 /*+ INDEX(t) */").is_err());
+    }
+
+    #[test]
+    fn multi_query_memory_budget_is_cumulative_and_hard_bound() {
+        let mut budget = ResultMemoryBudget::new(100);
+        assert_eq!(budget.remaining(), 100);
+        assert!(budget.try_consume(60));
+        assert_eq!(budget.remaining(), 40);
+        assert!(!budget.try_consume(41));
+        assert_eq!(budget.remaining(), 40, "failed consumption must not mutate");
+        assert!(budget.try_consume(40));
+        assert!(budget.is_exhausted());
+        assert!(!budget.try_consume(1));
+        assert_eq!(MAX_MULTI_QUERY_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn following_statement_helpers_respect_script_order() {
+        let statements = vec!["SELECT 1".to_string(), "SELECT 2".to_string()];
+        assert!(statement_has_following(&statements, &statements[0]));
+        assert!(!statement_has_following(&statements, &statements[1]));
     }
 }
