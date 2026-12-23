@@ -1,5 +1,5 @@
 import { CheckCircle2, Download, Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ipc } from "../api/client";
 import type { ExportFormat, ExportResponse, ExportSource, QueryResultSet } from "../types/ipc";
@@ -25,6 +25,19 @@ interface ExportModalProps {
  */
 const RESULT_SET_EXPORT_LIMIT = 5_000;
 
+function createQueryId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `export-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+type ExportOutcome =
+  | { kind: "success"; response: ExportResponse }
+  | { kind: "needs_overwrite" }
+  | { kind: "cancelled" }
+  | { kind: "error"; error: unknown };
+
 const formats: Array<{ value: ExportFormat; label: string; ext: string; detail: string }> = [
   { value: "csv", label: "CSV (UTF-8 BOM)", ext: "csv", detail: "Excel 兼容，包含 UTF-8 BOM 与公式注入防护" },
   { value: "json", label: "JSON", ext: "json", detail: "结构化数组，完整保留类型与重复列名" },
@@ -49,16 +62,71 @@ export function ExportModal({
   const [result, setResult] = useState<ExportResponse | null>(null);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const exportingRef = useRef(false);
+  const activeQueryIdRef = useRef<string | null>(null);
+  const exportSerialRef = useRef(0);
+  const mountedRef = useRef(true);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const cancelActiveExport = async (): Promise<void> => {
+    const queryId = activeQueryIdRef.current;
+    if (!queryId) return;
+    activeQueryIdRef.current = null;
+    try {
+      await ipc.cancelQuery({ connectionId, queryId });
+    } catch {
+      // Best-effort cleanup: the modal is closing/unmounting and the backend
+      // removes active-registry entries by Drop even if KILL fails.
+    }
+  };
+
+  // Cancel any in-flight export if a parent remounts with another connection.
+  useEffect(() => () => {
+    const queryId = activeQueryIdRef.current;
+    activeQueryIdRef.current = null;
+    exportingRef.current = false;
+    exportSerialRef.current += 1;
+    if (queryId) {
+      void ipc.cancelQuery({ connectionId, queryId }).catch(() => undefined);
+    }
+  }, [connectionId]);
+
+  // Component unmount must release the backend connection even if the parent
+  // did not get a chance to close the modal first.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      exportSerialRef.current += 1;
+      exportingRef.current = false;
+      const queryId = activeQueryIdRef.current;
+      activeQueryIdRef.current = null;
+      if (queryId) {
+        void ipc.cancelQuery({ connectionId, queryId }).catch(() => undefined);
+      }
+    };
+  }, [connectionId]);
 
   useEffect(() => {
     if (!open) {
       setConfirmOverwrite(false);
       setValidationError(null);
+      setCancelling(false);
+      setExporting(false);
+      exportSerialRef.current += 1;
+      exportingRef.current = false;
+      void cancelActiveExport();
       return;
     }
+    mountedRef.current = true;
     setResult(null);
     setConfirmOverwrite(false);
     setValidationError(null);
+    setCancelling(false);
+    exportingRef.current = false;
+    setExporting(false);
     setInsertTableName(table ?? "");
     const selected = formats.find((item) => item.value === format) ?? formats[0];
     setDestinationPath(`~/Downloads/${defaultFilename}.${selected?.ext ?? "csv"}`);
@@ -102,6 +170,7 @@ export function ExportModal({
 
   const handleExport = async (overwrite = false): Promise<void> => {
     setValidationError(null);
+    if (exportingRef.current) return;
     const destination = destinationPath.trim();
     if (!destination) {
       setValidationError("请输入输出文件路径");
@@ -116,11 +185,18 @@ export function ExportModal({
       setValidationError("当前没有可导出的结果");
       return;
     }
+    const serial = ++exportSerialRef.current;
+    const queryId = createQueryId();
+    activeQueryIdRef.current = queryId;
+    exportingRef.current = true;
     setExporting(true);
+    setCancelling(false);
+    let outcome: ExportOutcome;
     try {
       const sourceData = buildSource();
       const response = await ipc.exportQueryResult({
         connectionId,
+        queryId,
         schema: schema ?? null,
         sql: sourceData.sql ?? null,
         source: sourceData.source ?? null,
@@ -132,18 +208,68 @@ export function ExportModal({
         nullAs: "NULL",
         maxRows: null,
       });
-      setResult(response);
-      setConfirmOverwrite(false);
+      outcome = { kind: "success", response };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : "";
-      if (!overwrite && /exist|覆盖|overwrite/i.test(message)) {
-        setConfirmOverwrite(true);
+      const code = typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : "";
+      if (serial !== exportSerialRef.current || code === "QUERY_CANCELLED") {
+        outcome = { kind: "cancelled" };
+      } else if (!overwrite && /exist|覆盖|overwrite/i.test(message)) {
+        outcome = { kind: "needs_overwrite" };
       } else {
-        reportIpcError(error, "导出失败");
+        outcome = { kind: "error", error };
       }
-    } finally {
+    }
+    if (serial === exportSerialRef.current) {
+      activeQueryIdRef.current = null;
+    }
+    if (!mountedRef.current || serial !== exportSerialRef.current) return;
+    exportingRef.current = false;
+    setExporting(false);
+    setCancelling(false);
+    if (outcome.kind === "success") {
+      setResult(outcome.response);
+      setConfirmOverwrite(false);
+    } else if (outcome.kind === "needs_overwrite") {
+      setConfirmOverwrite(true);
+    } else if (outcome.kind === "error") {
+      reportIpcError(outcome.error, "导出失败");
+    }
+  };
+
+  const handleCancelExport = async (): Promise<void> => {
+    if (!exportingRef.current) return;
+    setCancelling(true);
+    exportingRef.current = false;
+    exportSerialRef.current += 1;
+    const queryId = activeQueryIdRef.current;
+    activeQueryIdRef.current = null;
+    if (queryId) {
+      try {
+        await ipc.cancelQuery({ connectionId, queryId });
+      } catch {
+        // Best-effort cancellation; the backend registry is cleaned up on Drop.
+      }
+    }
+    if (mountedRef.current) {
+      setCancelling(false);
       setExporting(false);
     }
+  };
+
+  const handleClose = (): void => {
+    exportSerialRef.current += 1;
+    const queryId = activeQueryIdRef.current;
+    activeQueryIdRef.current = null;
+    exportingRef.current = false;
+    if (queryId) {
+      void ipc.cancelQuery({ connectionId, queryId }).catch(() => undefined);
+    }
+    setExporting(false);
+    setCancelling(false);
+    onCloseRef.current();
   };
 
   return (
@@ -151,14 +277,19 @@ export function ExportModal({
       open={open}
       title="导出查询结果"
       subtitle={table ? `来源表：${table}` : resultSet ? `当前显示结果 · ${resultSet.rowCount} 行` : "选择导出格式与目标路径"}
-      onClose={onClose}
+      onClose={handleClose}
       widthClass="max-w-lg"
       testId="export-modal"
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={handleClose}>
             关闭
           </Button>
+          {exporting ? (
+            <Button variant="ghost" onClick={() => void handleCancelExport()} disabled={cancelling}>
+              {cancelling ? "正在取消…" : "取消导出"}
+            </Button>
+          ) : null}
           {confirmOverwrite ? (
             <>
               <Button variant="ghost" onClick={() => setConfirmOverwrite(false)} disabled={exporting}>

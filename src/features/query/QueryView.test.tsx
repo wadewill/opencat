@@ -46,6 +46,13 @@ describe("QueryView", () => {
     fireEvent.click(screen.getByRole("button", { name: /结果 2/ }));
     expect(await screen.findByText("8.4.2-mock-opencat")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: "清空结果" }));
+    await waitFor(() => {
+      const cleared = useTabStore.getState().tabs.find((item) => item.id === tab.id) as QueryTab;
+      expect(cleared.results).toEqual([]);
+      expect(cleared.messageSummary).toBeNull();
+    });
+
     fireEvent.click(screen.getByRole("button", { name: "消息" }));
     expect(screen.getByTestId("query-messages")).toBeInTheDocument();
     expect(screen.getByText("语句数")).toBeInTheDocument();

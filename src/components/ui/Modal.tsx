@@ -63,11 +63,16 @@ export function Modal({
     order: nextModalOrder(),
   });
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const restoreTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
+    if (restoreTimerRef.current !== null) {
+      window.clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
     const id = modalId.current.id;
     const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     restoreFocusRef.current = previouslyFocused;
@@ -115,15 +120,21 @@ export function Modal({
     };
 
     window.addEventListener("keydown", onKeyDown, true);
+    const restoreTarget = restoreFocusRef.current;
     return () => {
       window.clearTimeout(focusTimer);
       window.removeEventListener("keydown", onKeyDown, true);
       const index = modalStack.findIndex((entry) => entry.id === id);
       if (index >= 0) modalStack.splice(index, 1);
       if (modalStack.length === 0) document.body.style.overflow = previousBodyOverflow;
-      const restore = restoreFocusRef.current;
+      if (restoreTimerRef.current !== null) {
+        window.clearTimeout(restoreTimerRef.current);
+        restoreTimerRef.current = null;
+      }
+      const restore = restoreTarget;
       if (restore && restore.isConnected) {
-        window.setTimeout(() => {
+        restoreTimerRef.current = window.setTimeout(() => {
+          restoreTimerRef.current = null;
           if (!restore.isConnected) return;
           if (document.activeElement === document.body || document.activeElement === null) {
             restore.focus();
@@ -132,6 +143,13 @@ export function Modal({
       }
     };
   }, [open]);
+
+  useEffect(() => () => {
+    if (restoreTimerRef.current !== null) {
+      window.clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+    }
+  }, []);
 
   if (!open) return null;
 

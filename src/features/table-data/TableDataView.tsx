@@ -85,8 +85,23 @@ export function TableDataView({ tab }: TableDataViewProps) {
     }
   });
   const requestSerial = useRef(0);
+  const mountedRef = useRef(true);
+  const loadingIdentityRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSerial.current += 1;
+    };
+  }, []);
 
   const fetchData = useCallback(async (): Promise<void> => {
+    const identity = JSON.stringify([
+      tab.connectionId, tab.database, tab.table, tab.page, tab.pageSize, tab.sorts, tab.whereClause,
+    ]);
+    if (loadingIdentityRef.current === identity) return;
+    loadingIdentityRef.current = identity;
     const serial = ++requestSerial.current;
     setLoading(true);
     setError(null);
@@ -100,15 +115,18 @@ export function TableDataView({ tab }: TableDataViewProps) {
         sorts: tab.sorts,
         whereClause: tab.whereClause.trim() || null,
       });
-      if (serial !== requestSerial.current) return;
+      if (serial !== requestSerial.current || !mountedRef.current) return;
       setData(response);
       if (response.page !== tab.page) updateTab<TableDataTab>(tab.id, { page: response.page });
     } catch (err: unknown) {
-      if (serial !== requestSerial.current) return;
+      if (serial !== requestSerial.current || !mountedRef.current) return;
       setError(err instanceof Error ? err.message : "加载表数据失败");
       reportIpcError(err, "加载表数据失败");
     } finally {
-      if (serial === requestSerial.current) setLoading(false);
+      if (serial === requestSerial.current) {
+        loadingIdentityRef.current = null;
+        if (mountedRef.current) setLoading(false);
+      }
     }
   }, [tab.connectionId, tab.database, tab.page, tab.pageSize, tab.sorts, tab.table, tab.whereClause, tab.id, updateTab]);
 
@@ -150,12 +168,15 @@ export function TableDataView({ tab }: TableDataViewProps) {
   const endRow = data ? Math.min(tab.page * tab.pageSize + tab.pageSize, totalRows) : 0;
 
   const goToPage = (rawPage: number): void => {
+    if (loading) return;
     const nextPage = Math.max(0, Math.min(totalPages - 1, Math.trunc(rawPage)));
+    if (nextPage === tab.page) return;
     updateTab<TableDataTab>(tab.id, { page: nextPage });
     setPageDraft(String(nextPage + 1));
   };
 
   const commitPageDraft = (): void => {
+    if (loading) return;
     const parsed = Number.parseInt(pageDraft, 10);
     if (!Number.isFinite(parsed)) {
       setPageDraft(String(tab.page + 1));
@@ -176,54 +197,64 @@ export function TableDataView({ tab }: TableDataViewProps) {
     });
   };
 
-  const rowMeta = useMemo<Record<number, GridRowMeta>>(() => {
-    const meta: Record<number, GridRowMeta> = {};
-    if (tab.addedRows.length > 0) {
-      for (let index = 0; index < tab.addedRows.length; index += 1) meta[index] = { kind: "inserted" };
-    }
-    if (!data || !hasPrimaryKey) return meta;
+  // Build the row-index by primary key once per page. Pending-edit changes
+  // then update only a tiny sparse map instead of walking every page row.
+  const rowIndexByPrimaryKey = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!data || primaryKeyColumns.length === 0) return map;
     const pkIndexes = primaryKeyColumns.map((column) => columnIndexByName.get(column) ?? -1);
-    if (pkIndexes.some((index) => index < 0)) return meta;
+    if (pkIndexes.some((index) => index < 0)) return map;
     for (let dataIndex = 0; dataIndex < data.rows.length; dataIndex += 1) {
       const row = data.rows[dataIndex];
       if (!row) continue;
-      const key = pkIndexes
+      const key = `pk:${pkIndexes
         .map((columnIndex, i) => `${primaryKeyColumns[i]}=${cellKey(row[columnIndex] ?? { kind: "null" })}`)
-        .join("&");
-      const existing = tab.pendingEdits[`pk:${key}`];
-      const gridIndex = dataIndex + tab.addedRows.length;
-      if (existing?.kind === "delete") meta[gridIndex] = { kind: "deleted" };
-      else if (existing?.kind === "update") meta[gridIndex] = { kind: "updated" };
+        .join("&")}`;
+      map.set(key, dataIndex);
     }
-    return meta;
-  }, [columnIndexByName, data, hasPrimaryKey, primaryKeyColumns, tab.addedRows.length, tab.pendingEdits]);
+    return map;
+  }, [columnIndexByName, data, primaryKeyColumns]);
 
-  const updatedCells = useMemo(() => {
-    const result = new Set<string>();
-    if (!data || primaryKeyColumns.length === 0) return result;
-    const pkIndexes = primaryKeyColumns.map((column) => columnIndexByName.get(column) ?? -1);
-    if (pkIndexes.some((index) => index < 0)) return result;
-    const rowIndexByKey = new Map<string, number>();
-    for (let dataIndex = 0; dataIndex < data.rows.length; dataIndex += 1) {
-      const row = data.rows[dataIndex];
-      if (!row) continue;
-      const key = pkIndexes
-        .map((columnIndex, i) => `${primaryKeyColumns[i]}=${cellKey(row[columnIndex] ?? { kind: "null" })}`)
-        .join("&");
-      rowIndexByKey.set(`pk:${key}`, dataIndex);
-    }
+  const editedStateByGridIndex = useMemo(() => {
+    const map = new Map<number, "updated" | "deleted">();
+    if (rowIndexByPrimaryKey.size === 0) return map;
     for (const [key, edit] of Object.entries(tab.pendingEdits)) {
-      if (edit.kind !== "update" || !edit.changes) continue;
-      const dataIndex = rowIndexByKey.get(key);
+      if (edit.kind !== "update" && edit.kind !== "delete") continue;
+      const dataIndex = rowIndexByPrimaryKey.get(key);
       if (dataIndex === undefined) continue;
-      const gridIndex = dataIndex + tab.addedRows.length;
-      for (const column of Object.keys(edit.changes)) {
-        const columnIndex = columnIndexByName.get(column);
-        if (columnIndex !== undefined) result.add(`${gridIndex}:${columnIndex}`);
-      }
+      map.set(dataIndex + tab.addedRows.length, edit.kind === "update" ? "updated" : "deleted");
     }
-    return result;
-  }, [columnIndexByName, data, primaryKeyColumns, tab.addedRows.length, tab.pendingEdits]);
+    return map;
+  }, [rowIndexByPrimaryKey, tab.addedRows.length, tab.pendingEdits]);
+
+  const insertedMeta = useMemo<GridRowMeta>(() => ({ kind: "inserted" }), []);
+  const updatedMeta = useMemo<GridRowMeta>(() => ({ kind: "updated" }), []);
+  const deletedMeta = useMemo<GridRowMeta>(() => ({ kind: "deleted" }), []);
+
+  const rowMetaGetter = useCallback(
+    (gridIndex: number): GridRowMeta | undefined => {
+      if (gridIndex < tab.addedRows.length) return insertedMeta;
+      const state = editedStateByGridIndex.get(gridIndex);
+      if (state === "deleted") return deletedMeta;
+      if (state === "updated") return updatedMeta;
+      return undefined;
+    },
+    [deletedMeta, editedStateByGridIndex, insertedMeta, tab.addedRows.length, updatedMeta],
+  );
+
+  const updatedCellPredicate = useCallback(
+    (gridIndex: number, columnIndex: number): boolean => {
+      if (gridIndex < tab.addedRows.length) return false;
+      const row = data?.rows[gridIndex - tab.addedRows.length];
+      if (!row || !hasPrimaryKey) return false;
+      const edit = tab.pendingEdits[rowKeyFor(row)];
+      if (edit?.kind !== "update" || !edit.changes) return false;
+      const column = data?.columns[columnIndex]?.name;
+      return column !== undefined && Object.prototype.hasOwnProperty.call(edit.changes, column);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data, hasPrimaryKey, tab.addedRows.length, tab.pendingEdits],
+  );
 
   const rowKeyFor = (row: CellValue[]): string => {
     if (!data) return "";
@@ -247,6 +278,7 @@ export function TableDataView({ tab }: TableDataViewProps) {
   };
 
   const handleSort = (column: string): void => {
+    if (loading) return;
     const current = tab.sorts[0];
     let sorts: SortSpec[] = [];
     if (!current || current.column !== column) sorts = [{ column, direction: "asc" }];
@@ -256,10 +288,12 @@ export function TableDataView({ tab }: TableDataViewProps) {
   };
 
   const applyWhere = (): void => {
+    if (loading) return;
     updateTab<TableDataTab>(tab.id, { whereClause: whereDraft.trim(), page: 0 });
   };
 
   const clearWhere = (): void => {
+    if (loading) return;
     setWhereDraft("");
     updateTab<TableDataTab>(tab.id, { whereClause: "", page: 0 });
   };
@@ -459,7 +493,7 @@ export function TableDataView({ tab }: TableDataViewProps) {
           ) : null}
         </div>
         <div className="flex items-center gap-1">
-          <Button size="xs" variant="ghost" icon={<RefreshCw size={12} className={loading ? "animate-spin" : ""} />} onClick={() => void fetchData()}>
+          <Button size="xs" variant="ghost" icon={<RefreshCw size={12} className={loading ? "animate-spin" : ""} />} onClick={() => void fetchData()} disabled={loading}>
             刷新
           </Button>
           <Button size="xs" variant="subtle" icon={<Plus size={12} />} onClick={addRow} disabled={!data || !editable} title={!hasPrimaryKey ? "无主键表仅允许只读" : undefined}>
@@ -521,8 +555,8 @@ export function TableDataView({ tab }: TableDataViewProps) {
             primaryKeyColumns={primaryKeyColumns}
             editable={editable}
             height="100%"
-            rowMeta={rowMeta}
-            updatedCells={updatedCells}
+            rowMetaGetter={rowMetaGetter}
+            updatedCell={updatedCellPredicate}
             selectedRowIndex={selectedRow}
             onSelectRow={setSelectedRow}
             onSort={handleSort}
@@ -556,6 +590,7 @@ export function TableDataView({ tab }: TableDataViewProps) {
             <select
               aria-label="每页行数"
               value={tab.pageSize}
+              disabled={loading}
               onChange={(event) => updateTab<TableDataTab>(tab.id, { pageSize: Number(event.target.value), page: 0 })}
               className="h-6 rounded border border-line bg-surface px-1 font-mono text-[10px] text-ink outline-none"
             >
@@ -564,8 +599,8 @@ export function TableDataView({ tab }: TableDataViewProps) {
               ))}
             </select>
           </label>
-          <Button size="xs" variant="ghost" aria-label="第一页" disabled={tab.page <= 0} onClick={() => goToPage(0)} icon={<ChevronFirst size={13} />} />
-          <Button size="xs" variant="ghost" aria-label="上一页" disabled={tab.page <= 0} onClick={() => goToPage(tab.page - 1)} icon={<ChevronLeft size={13} />} />
+          <Button size="xs" variant="ghost" aria-label="第一页" disabled={loading || tab.page <= 0} onClick={() => goToPage(0)} icon={<ChevronFirst size={13} />} />
+          <Button size="xs" variant="ghost" aria-label="上一页" disabled={loading || tab.page <= 0} onClick={() => goToPage(tab.page - 1)} icon={<ChevronLeft size={13} />} />
           <label className="flex items-center gap-1 font-mono text-[10px]">
             <input
               aria-label="当前页码"
@@ -583,8 +618,8 @@ export function TableDataView({ tab }: TableDataViewProps) {
             />
             <span>/ {formatNumber(totalPages)}</span>
           </label>
-          <Button size="xs" variant="ghost" aria-label="下一页" disabled={tab.page + 1 >= totalPages} onClick={() => goToPage(tab.page + 1)} icon={<ChevronRight size={13} />} />
-          <Button size="xs" variant="ghost" aria-label="最后一页" disabled={tab.page + 1 >= totalPages} onClick={() => goToPage(totalPages - 1)} icon={<ChevronLast size={13} />} />
+          <Button size="xs" variant="ghost" aria-label="下一页" disabled={loading || tab.page + 1 >= totalPages} onClick={() => goToPage(tab.page + 1)} icon={<ChevronRight size={13} />} />
+          <Button size="xs" variant="ghost" aria-label="最后一页" disabled={loading || tab.page + 1 >= totalPages} onClick={() => goToPage(totalPages - 1)} icon={<ChevronLast size={13} />} />
         </div>
       </div>
 

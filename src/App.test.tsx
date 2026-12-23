@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "./App";
@@ -148,5 +148,33 @@ describe("OpenCat shell", () => {
       if (toastId) useAppStore.getState().dismissToast(toastId);
     });
     expect(useAppStore.getState().toasts).toHaveLength(0);
+  });
+});
+
+describe("App tab mount LRU", () => {
+  it("unmounts closed and older inactive tab panes while preserving on-demand remounting", async () => {
+    render(<App />);
+    expect(await screen.findByText("本地开发 MySQL", {}, { timeout: 2000 })).toBeInTheDocument();
+
+    const ids = Array.from({ length: 7 }, (_, index) =>
+      useTabStore.getState().openQuery({ connectionId: "conn-local", database: "opencat_demo", title: `LRU ${index}` }),
+    );
+    await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(1));
+    for (const id of ids.slice(1)) {
+      act(() => useTabStore.getState().setActiveTab(id));
+    }
+    // Active tab + at most four hidden tabs stay mounted; earlier panes are
+    // disposed and can be remounted when activated again.
+    await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(5));
+    const oldest = ids[0]!;
+    expect(within(screen.getByTestId(`workspace-tab-${oldest}`)).queryByLabelText("SQL 查询编辑器")).not.toBeInTheDocument();
+    act(() => useTabStore.getState().setActiveTab(oldest));
+    await waitFor(() => expect(screen.getAllByLabelText("SQL 查询编辑器")).toHaveLength(5));
+    expect(within(screen.getByTestId(`workspace-tab-${oldest}`)).getByLabelText("SQL 查询编辑器")).toBeInTheDocument();
+
+    const latest = ids.at(-1)!;
+    act(() => useTabStore.getState().requestCloseTab(latest));
+    await waitFor(() => expect(useTabStore.getState().tabs.some((tab) => tab.id === latest)).toBe(false));
+    expect(screen.queryByTestId(`workspace-tab-${latest}`)).not.toBeInTheDocument();
   });
 });

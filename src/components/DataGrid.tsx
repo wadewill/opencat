@@ -51,7 +51,12 @@ interface DataGridProps {
   editable?: boolean;
   height?: number | string;
   className?: string;
+  /** O(1) row metadata lookup. Prefer this for paged data. */
+  rowMetaGetter?: (rowIndex: number) => GridRowMeta | undefined;
+  /** Legacy map form retained for callers with small in-memory datasets. */
   rowMeta?: Record<number, GridRowMeta>;
+  /** O(1) edited-cell predicate. Prefer this for paged data. */
+  updatedCell?: (rowIndex: number, columnIndex: number) => boolean;
   updatedCells?: Set<string>;
   selectedRowIndex?: number | null;
   onSelectRow?: (index: number) => void;
@@ -327,7 +332,9 @@ interface GridRowProps {
   totalWidth: number;
   selected: boolean;
   rowState: "inserted" | "updated" | "deleted" | "none";
-  editedColumns: Set<number> | null;
+  isCellEdited: (rowIndex: number, columnIndex: number) => boolean;
+  /** Monotonic key of the edited columns for this row, for memo diagnostics. */
+  editedSignature: string;
   /** `true` only for the single row that owns the inline editor. */
   isEditingRow: boolean;
   editTarget: CellEditTarget | null;
@@ -357,7 +364,8 @@ const GridRow = memo(function GridRow({
   totalWidth,
   selected,
   rowState,
-  editedColumns,
+  isCellEdited,
+  editedSignature,
   isEditingRow,
   editTarget,
   editDraft,
@@ -372,6 +380,7 @@ const GridRow = memo(function GridRow({
   onInspect,
 }: GridRowProps) {
   void stateKey;
+  void editedSignature;
   void isEditingRow;
   return (
     <div
@@ -414,7 +423,7 @@ const GridRow = memo(function GridRow({
             value={value}
             column={column}
             width={width}
-            isEdited={editedColumns?.has(columnIndex) ?? false}
+            isEdited={isCellEdited(rowIndex, columnIndex)}
             isEditing={isEditing}
             editDraft={isEditing ? editDraft : ""}
             editError={isEditing ? editError : null}
@@ -469,7 +478,8 @@ function areGridRowsEqual(previous: GridRowProps, next: GridRowProps): boolean {
     previous.totalWidth === next.totalWidth &&
     previous.selected === next.selected &&
     previous.rowState === next.rowState &&
-    previous.editedColumns === next.editedColumns &&
+    previous.isCellEdited === next.isCellEdited &&
+    previous.editedSignature === next.editedSignature &&
     previous.onSelect === next.onSelect &&
     previous.onStartEdit === next.onStartEdit &&
     previous.onInspect === next.onInspect
@@ -482,7 +492,9 @@ export function DataGrid({
   editable = false,
   height = "100%",
   className,
+  rowMetaGetter,
   rowMeta,
+  updatedCell,
   updatedCells,
   selectedRowIndex = null,
   onSelectRow,
@@ -778,20 +790,26 @@ export function DataGrid({
     setInspectorError(null);
   };
 
-  const editedColumnsByRow = useMemo(() => {
-    const map = new Map<number, Set<number>>();
-    if (!updatedCells || updatedCells.size === 0) return map;
-    for (const entry of updatedCells) {
-      const [rowPart, columnPart] = entry.split(":");
-      const rowIndex = Number(rowPart);
-      const columnIndex = Number(columnPart);
-      if (!Number.isFinite(rowIndex) || !Number.isFinite(columnIndex)) continue;
-      const set = map.get(rowIndex) ?? new Set<number>();
-      set.add(columnIndex);
-      map.set(rowIndex, set);
-    }
-    return map;
-  }, [updatedCells]);
+  const isCellUpdated = useCallback(
+    (rowIndex: number, columnIndex: number): boolean => {
+      if (updatedCell) return updatedCell(rowIndex, columnIndex);
+      return updatedCells?.has(`${rowIndex}:${columnIndex}`) ?? false;
+    },
+    [updatedCell, updatedCells],
+  );
+
+  const editedSignatureForRow = useCallback(
+    (rowIndex: number): string =>
+      columnsWithKeys
+        .map(({ index }) => (isCellUpdated(rowIndex, index) ? "1" : "0"))
+        .join(""),
+    [columnsWithKeys, isCellUpdated],
+  );
+
+  const getRowMeta = useCallback(
+    (rowIndex: number): GridRowMeta | undefined => rowMetaGetter?.(rowIndex) ?? rowMeta?.[rowIndex],
+    [rowMeta, rowMetaGetter],
+  );
 
   return (
     <div
@@ -895,7 +913,7 @@ export function DataGrid({
           ) : (
             renderedRows.map((virtualRow) => {
               const row = rows[virtualRow.index] ?? [];
-              const meta = rowMeta?.[virtualRow.index];
+              const meta = getRowMeta(virtualRow.index);
               const rowState = meta?.kind ?? "none";
               const selected = selectedRowIndex === virtualRow.index;
               return (
@@ -914,7 +932,8 @@ export function DataGrid({
                   totalWidth={totalWidth}
                   selected={selected}
                   rowState={rowState}
-                  editedColumns={editedColumnsByRow.get(virtualRow.index) ?? null}
+                  isCellEdited={isCellUpdated}
+                  editedSignature={editedSignatureForRow(virtualRow.index)}
                   isEditingRow={editTarget?.rowIndex === virtualRow.index}
                   editTarget={editTarget}
                   editDraft={editDraft}

@@ -102,3 +102,43 @@ describe("ExportModal", () => {
     exportSpy.mockRestore();
   });
 });
+
+describe("ExportModal cancellation", () => {
+  it("passes a unique queryId and cancels an in-flight export from the cancel button", async () => {
+    const exportSpy = vi.spyOn(ipc, "exportQueryResult").mockImplementation(() => new Promise(() => undefined));
+    const cancelSpy = vi.spyOn(ipc, "cancelQuery").mockResolvedValue(null);
+    render(
+      <ExportModal
+        open
+        connectionId="conn-local"
+        sql="SELECT SLEEP(10)"
+        onClose={() => undefined}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "开始导出" }));
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledTimes(1));
+    const queryId = exportSpy.mock.calls[0]?.[0]?.queryId;
+    expect(queryId).toBeTruthy();
+    expect(queryId).toMatch(/^[0-9a-f-]{16,}|^export-/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "取消导出" }));
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith({ connectionId: "conn-local", queryId }));
+    exportSpy.mockRestore();
+    cancelSpy.mockRestore();
+  });
+
+  it("cancels the active query when the component unmounts during export", async () => {
+    const exportSpy = vi.spyOn(ipc, "exportQueryResult").mockImplementation(() => new Promise(() => undefined));
+    const cancelSpy = vi.spyOn(ipc, "cancelQuery").mockResolvedValue(null);
+    const { unmount } = render(
+      <ExportModal open connectionId="conn-local" sql="SELECT 1" onClose={() => undefined} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "开始导出" }));
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledTimes(1));
+    const queryId = exportSpy.mock.calls[0]?.[0]?.queryId;
+    unmount();
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith({ connectionId: "conn-local", queryId }));
+    exportSpy.mockRestore();
+    cancelSpy.mockRestore();
+  });
+});

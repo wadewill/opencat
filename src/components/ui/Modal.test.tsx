@@ -76,3 +76,27 @@ describe("Modal accessibility", () => {
     expect(onOuterClose).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Modal focus restore timer cleanup", () => {
+  it("does not restore focus after the modal unmounts before its restore timer drains", () => {
+    vi.useFakeTimers();
+    try {
+      const trigger = document.createElement("button");
+      document.body.appendChild(trigger);
+      trigger.focus();
+      const { rerender, unmount } = render(
+        <Modal open title="焦点测试" onClose={() => undefined}>
+          <button type="button">按钮</button>
+        </Modal>,
+      );
+      vi.runAllTimers();
+      rerender(<Modal open={false} title="焦点测试" onClose={() => undefined}><button type="button">按钮</button></Modal>);
+      unmount();
+      vi.runAllTimers();
+      expect(document.activeElement).not.toBe(trigger);
+      trigger.remove();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

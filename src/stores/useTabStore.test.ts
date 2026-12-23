@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { useTabStore } from "./useTabStore";
+import { resetResultBudgetForTests, useTabStore } from "./useTabStore";
 
 beforeEach(() => {
   useTabStore.setState({ tabs: [], activeTabId: null, pendingCloseTabId: null, pendingCloseOthersId: null });
@@ -48,5 +48,40 @@ describe("useTabStore dirty close guards", () => {
     expect(state.tabs).toHaveLength(1);
     expect(state.tabs[0]?.database).toBe("db_b");
     expect(state.activeTabId).toBe(state.tabs[0]?.id);
+  });
+});
+
+describe("useTabStore result memory budget", () => {
+  it("clears a tab's result set and releases older inactive query results over budget", () => {
+    resetResultBudgetForTests();
+    const ids = Array.from({ length: 6 }, (_, index) =>
+      useTabStore.getState().openQuery({ connectionId: "c", database: "db", title: `Q${index}` }),
+    );
+    const largeResult = (rowCount: number) => [{
+      columns: [],
+      rows: Array.from({ length: rowCount }, () => []),
+      rowCount,
+      affectedRows: 0,
+      executionTimeMs: 1,
+      warnings: [],
+      statement: "SELECT 1",
+      truncated: false,
+    }];
+    for (let index = 0; index < ids.length; index += 1) {
+      const id = ids[index]!;
+      useTabStore.getState().setActiveTab(id);
+      useTabStore.getState().updateTab(id, { results: largeResult(10_000) });
+    }
+    const state = useTabStore.getState();
+    const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+    expect(active?.type === "query" ? active.results : []).toHaveLength(1);
+    const clearedCount = state.tabs.filter((tab) => tab.type === "query" && tab.results.length === 0).length;
+    expect(clearedCount).toBeGreaterThanOrEqual(2);
+
+    const target = ids.at(-1)!;
+    useTabStore.getState().setActiveTab(target);
+    useTabStore.getState().clearTabResults(target);
+    const cleared = useTabStore.getState().tabs.find((tab) => tab.id === target);
+    expect(cleared?.type === "query" ? cleared.results : null).toEqual([]);
   });
 });

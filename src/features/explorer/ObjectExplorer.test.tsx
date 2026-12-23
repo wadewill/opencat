@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { resetIpcTransport, setMockIpcHandler } from "../../api/client";
+import { ipc, resetIpcTransport, setMockIpcHandler } from "../../api/client";
 import { mockServer, resetMockServerState } from "../../api/mockServer";
 import { useAppStore } from "../../stores/useAppStore";
 import { useConnectionStore } from "../../stores/useConnectionStore";
@@ -308,5 +308,34 @@ describe("ObjectExplorer request sequencing and state cleanup", () => {
     await waitFor(() => expect(useTabStore.getState().tabs.some((tab) => tab.id === tabId)).toBe(false));
     expect(useConnectionStore.getState().selectedDatabase["conn-local"]).toBeNull();
     await waitFor(() => expect(screen.queryByTestId("database-row-opencat_demo")).not.toBeInTheDocument());
+  });
+
+  it("bounds concurrent metadata refreshes when refreshing all connected profiles", async () => {
+    const connected = Array.from({ length: 5 }, (_, index) => ({
+      ...useConnectionStore.getState().connections[0]!,
+      id: `bulk-${index}`,
+      name: `Bulk ${index}`,
+    }));
+    useConnectionStore.setState({
+      connections: connected,
+      statuses: Object.fromEntries(connected.map((connection) => [connection.id, "connected" as const])),
+      caches: {},
+    });
+    let active = 0;
+    let peak = 0;
+    const original = ipc.listDatabases.bind(ipc);
+    const spy = vi.spyOn(ipc, "listDatabases").mockImplementation(async (request) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const result = await original(request);
+      active -= 1;
+      return result;
+    });
+    render(<ObjectExplorer onCreateTable={() => undefined} />);
+    fireEvent.click(screen.getByLabelText("刷新对象浏览器"));
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(5));
+    expect(peak).toBeLessThanOrEqual(2);
+    spy.mockRestore();
   });
 });
