@@ -1,6 +1,6 @@
 [package]
 name = "opencat"
-version = "0.1.0"
+version = "0.2.0"
 description = "OpenCat — a native, crash-safe MySQL desktop client"
 authors = ["OpenCat"]
 license-file = "../LICENSE"

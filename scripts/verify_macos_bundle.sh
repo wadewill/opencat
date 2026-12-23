@@ -8,7 +8,7 @@ cd "${ROOT_DIR}"
 
 BUNDLE_DIR="src-tauri/target/release/bundle"
 APP_PATH="${BUNDLE_DIR}/macos/OpenCat.app"
-DMG_PATH="${BUNDLE_DIR}/dmg/OpenCat_0.1.0_aarch64.dmg"
+DMG_PATH="${BUNDLE_DIR}/dmg/OpenCat_0.2.0_aarch64.dmg"
 
 for candidate in "${BUNDLE_DIR}"/dmg/OpenCat_*.dmg; do
   if [[ -f "${candidate}" ]]; then DMG_PATH="${candidate}"; break; fi

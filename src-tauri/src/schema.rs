@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::connection::ConnectionManager;
 use crate::error::{AppError, AppResult};
 use crate::mysql_codec::{
-    attach_column_comments, decode_row, encode_cell, format_sql_literal,
+    attach_column_comments_for_connection, decode_row, encode_cell, format_sql_literal,
     invalidate_column_comment_cache, is_valid_numeric_literal, map_mysql_error,
     query_column_from_column, quote_ident, row_text, row_u64, try_format_sql_literal,
 };
@@ -2529,7 +2529,13 @@ pub async fn fetch_table_data_on(
                     .iter()
                     .map(query_column_from_column)
                     .collect::<Vec<_>>();
-                attach_column_comments(conn, &wire_columns, &mut query_columns).await?;
+                attach_column_comments_for_connection(
+                    &request.connection_id,
+                    conn,
+                    &wire_columns,
+                    &mut query_columns,
+                )
+                .await?;
                 let _ = &columns;
                 Ok(TableDataResponse {
                     columns: query_columns,
