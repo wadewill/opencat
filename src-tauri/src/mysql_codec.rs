@@ -5,7 +5,7 @@
 //! textual representation.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -52,12 +52,28 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
     hex_encode_with(bytes, HEX_LOWER)
 }
 
-/// Builds the locked binary cell representation for arbitrary bytes.
+/// Maximum raw bytes expanded into hexadecimal for one binary cell. Larger
+/// payloads are truncated in the preview/hex field to keep a single BLOB from
+/// multiplying memory by two (and then again through IPC/WebView storage).
+pub const MAX_ENCODED_BINARY_BYTES: usize = 256 * 1024;
+
+/// Builds the locked binary cell representation for arbitrary bytes with a
+/// bounded hex payload. `byte_len` remains the original wire length so UI can
+/// distinguish a truncated preview from the true field size.
 pub fn encode_bytes(bytes: &[u8]) -> CellValue {
+    let encoded_len = bytes.len().min(MAX_ENCODED_BINARY_BYTES);
+    let mut hex = hex_encode_lower(&bytes[..encoded_len]);
+    if bytes.len() > encoded_len {
+        hex.push_str("…[truncated]");
+    }
     CellValue::Bytes {
-        hex: hex_encode_lower(bytes),
+        hex,
         byte_len: bytes.len(),
-        preview: bytes_preview(bytes, 32),
+        preview: if bytes.len() > encoded_len {
+            format!("{}…[truncated]", bytes_preview(&bytes[..encoded_len], 32))
+        } else {
+            bytes_preview(bytes, 32)
+        },
     }
 }
 
@@ -534,12 +550,18 @@ pub fn query_column_from_column(column: &Column) -> QueryColumn {
 /// (a five-table join meant five extra queries, repeated for every statement of
 /// a script).
 const COMMENT_CACHE_TTL: Duration = Duration::from_secs(300);
+const COMMENT_CACHE_CAPACITY: usize = 512;
 
-type CommentKey = (String, String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CommentKey {
+    connection_id: String,
+    schema: String,
+    table: String,
+}
 
 struct CachedComments {
     fetched_at: Instant,
-    comments: HashMap<String, String>,
+    comments: Arc<HashMap<String, String>>,
 }
 
 fn comment_cache() -> &'static StdMutex<HashMap<CommentKey, CachedComments>> {
@@ -547,38 +569,85 @@ fn comment_cache() -> &'static StdMutex<HashMap<CommentKey, CachedComments>> {
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-fn cached_comments(key: &CommentKey) -> Option<HashMap<String, String>> {
-    let cache = comment_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get(key).and_then(|entry| {
-        (entry.fetched_at.elapsed() < COMMENT_CACHE_TTL).then(|| entry.comments.clone())
+fn with_comment_cache<T>(
+    operation: impl FnOnce(&mut HashMap<CommentKey, CachedComments>) -> T,
+) -> T {
+    let mut cache = match comment_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("OpenCat: column-comment cache lock was poisoned; clearing cache state");
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            comment_cache().clear_poison();
+            guard
+        }
+    };
+    operation(&mut cache)
+}
+
+fn cached_comments(key: &CommentKey) -> Option<Arc<HashMap<String, String>>> {
+    with_comment_cache(|cache| {
+        cache
+            .get(key)
+            .filter(|entry| entry.fetched_at.elapsed() < COMMENT_CACHE_TTL)
+            .map(|entry| Arc::clone(&entry.comments))
     })
 }
 
 fn store_comments(key: CommentKey, comments: HashMap<String, String>) {
-    let mut cache = comment_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() > 512 {
-        cache.retain(|_, entry| entry.fetched_at.elapsed() < COMMENT_CACHE_TTL);
-    }
-    cache.insert(
-        key,
-        CachedComments {
-            fetched_at: Instant::now(),
-            comments,
-        },
-    );
+    with_comment_cache(|cache| {
+        let now = Instant::now();
+        if cache.len() >= COMMENT_CACHE_CAPACITY {
+            cache.retain(|_, entry| now.duration_since(entry.fetched_at) < COMMENT_CACHE_TTL);
+        }
+        while !cache.contains_key(&key) && cache.len() >= COMMENT_CACHE_CAPACITY {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            key,
+            CachedComments {
+                fetched_at: now,
+                comments: Arc::new(comments),
+            },
+        );
+        while cache.len() > COMMENT_CACHE_CAPACITY {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+        debug_assert!(cache.len() <= COMMENT_CACHE_CAPACITY);
+    });
+}
+
+/// Drops all cached column comments belonging to one connection scope. Called
+/// when a connection is disconnected/edited/deleted so stale metadata cannot
+/// survive a profile replacement.
+pub fn clear_column_comment_cache_for_connection(connection_id: &str) {
+    with_comment_cache(|cache| {
+        cache.retain(|key, _| key.connection_id != connection_id);
+    });
 }
 
 /// Drops cached comments for one table. Must be called after DDL that can
 /// change `COLUMN_COMMENT` so the next result set reflects the new value.
+/// The compatibility API invalidates this table across all connections because
+/// older callers do not have a connection dimension.
 pub fn invalidate_column_comment_cache(schema: &str, table: &str) {
-    comment_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(schema.to_string(), table.to_string()));
+    with_comment_cache(|cache| {
+        cache.retain(|key, _| !(key.schema == schema && key.table == table));
+    });
 }
 
 /// Enriches result columns with optional column comments from
@@ -588,6 +657,25 @@ pub fn invalidate_column_comment_cache(schema: &str, table: &str) {
 /// All uncached tables are resolved with a single round trip instead of one
 /// query per table.
 pub async fn attach_column_comments(
+    conn: &mut mysql_async::Conn,
+    wire_columns: &[Column],
+    query_columns: &mut [QueryColumn],
+) -> AppResult<()> {
+    const LEGACY_CONNECTION_SCOPE: &str = "__legacy_unscoped__";
+    attach_column_comments_for_connection(
+        LEGACY_CONNECTION_SCOPE,
+        conn,
+        wire_columns,
+        query_columns,
+    )
+    .await
+}
+
+/// Connection-scoped variant: production query execution passes the manager's
+/// `connection_id` so two profiles pointing at different MySQL instances can
+/// never share same-named schema/table comments.
+pub async fn attach_column_comments_for_connection(
+    connection_id: &str,
     conn: &mut mysql_async::Conn,
     wire_columns: &[Column],
     query_columns: &mut [QueryColumn],
@@ -624,11 +712,20 @@ pub async fn attach_column_comments(
 
     let mut comments: BTreeMap<(String, String, String), String> = BTreeMap::new();
     let mut missing: Vec<CommentKey> = Vec::new();
-    for key in table_names {
+    for (schema, table) in table_names {
+        let key = CommentKey {
+            connection_id: connection_id.to_string(),
+            schema,
+            table,
+        };
         match cached_comments(&key) {
             Some(entry) => {
-                for (name, comment) in entry {
-                    comments.insert((key.0.clone(), key.1.clone(), name), comment);
+                let table = key.table.clone();
+                for (name, comment) in entry.iter() {
+                    comments.insert(
+                        (key.schema.clone(), table.clone(), name.clone()),
+                        comment.clone(),
+                    );
                 }
             }
             None => missing.push(key),
@@ -648,7 +745,12 @@ pub async fn attach_column_comments(
         );
         let params = missing
             .iter()
-            .flat_map(|(schema, table)| [Value::from(schema.as_str()), Value::from(table.as_str())])
+            .flat_map(|key| {
+                [
+                    Value::from(key.schema.as_str()),
+                    Value::from(key.table.as_str()),
+                ]
+            })
             .collect::<Vec<Value>>();
 
         let mut fetched: HashMap<CommentKey, HashMap<String, String>> = HashMap::new();
@@ -672,14 +774,13 @@ pub async fn attach_column_comments(
             ) else {
                 continue;
             };
-            comments.insert(
-                (schema.clone(), table.clone(), name.clone()),
-                comment.clone(),
-            );
-            fetched
-                .entry((schema, table))
-                .or_default()
-                .insert(name, comment);
+            let key = CommentKey {
+                connection_id: connection_id.to_string(),
+                schema: schema.clone(),
+                table: table.clone(),
+            };
+            comments.insert((schema, table, name.clone()), comment.clone());
+            fetched.entry(key).or_default().insert(name, comment);
         }
         let _ = result.drop_result().await;
 
@@ -1139,5 +1240,102 @@ mod tests {
             value: "1; DROP TABLE users".to_string(),
         };
         assert_eq!(format_sql_literal(&invalid), "NULL");
+    }
+    #[test]
+    fn encodes_large_binary_values_as_bounded_preview() {
+        let payload = vec![0xab; MAX_ENCODED_BINARY_BYTES + 99];
+        let encoded = encode_bytes(&payload);
+        let CellValue::Bytes {
+            hex,
+            byte_len,
+            preview,
+        } = encoded
+        else {
+            panic!("expected binary cell");
+        };
+        assert_eq!(byte_len, payload.len());
+        assert!(hex.ends_with("…[truncated]"));
+        assert!(hex.len() < payload.len() * 2);
+        assert!(preview.ends_with("…[truncated]"));
+        assert!(preview.len() < 256);
+
+        let small = encode_bytes(&[0x00, 0xff]);
+        assert_eq!(
+            small,
+            CellValue::Bytes {
+                hex: "00ff".to_string(),
+                byte_len: 2,
+                preview: "00 FF".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn comment_cache_is_connection_scoped_and_bounded() {
+        let connection_a = format!("cache-a-{}", uuid::Uuid::new_v4());
+        let connection_b = format!("cache-b-{}", uuid::Uuid::new_v4());
+        let key_a = CommentKey {
+            connection_id: connection_a.clone(),
+            schema: "app".to_string(),
+            table: "users".to_string(),
+        };
+        let key_b = CommentKey {
+            connection_id: connection_b.clone(),
+            schema: "app".to_string(),
+            table: "users".to_string(),
+        };
+        store_comments(
+            key_a.clone(),
+            HashMap::from([("name".to_string(), "A".to_string())]),
+        );
+        store_comments(
+            key_b.clone(),
+            HashMap::from([("name".to_string(), "B".to_string())]),
+        );
+        let first = cached_comments(&key_a).expect("cached A");
+        let second = cached_comments(&key_a).expect("cached A again");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "cache reads must share an Arc"
+        );
+        assert_eq!(first.get("name").map(String::as_str), Some("A"));
+        assert_eq!(
+            cached_comments(&key_b).and_then(|entry| entry.get("name").cloned()),
+            Some("B".to_string())
+        );
+
+        for index in 0..600 {
+            store_comments(
+                CommentKey {
+                    connection_id: format!("cap-{index}"),
+                    schema: "app".to_string(),
+                    table: format!("table_{index}"),
+                },
+                HashMap::new(),
+            );
+        }
+        assert!(with_comment_cache(|cache| cache.len()) <= COMMENT_CACHE_CAPACITY);
+
+        clear_column_comment_cache_for_connection(&connection_a);
+        assert!(cached_comments(&key_a).is_none());
+        clear_column_comment_cache_for_connection(&connection_b);
+
+        // Poisoning the cache lock must clear the potentially inconsistent
+        // state and allow subsequent reads/writes instead of propagating panic.
+        let _ = std::thread::spawn(|| {
+            let _guard = comment_cache().lock().expect("cache lock");
+            panic!("intentionally poison cache lock for test");
+        })
+        .join();
+        assert!(cached_comments(&key_a).is_none());
+        store_comments(
+            key_a.clone(),
+            HashMap::from([("name".to_string(), "after-poison".to_string())]),
+        );
+        assert_eq!(
+            cached_comments(&key_a).and_then(|entry| entry.get("name").cloned()),
+            Some("after-poison".to_string())
+        );
+        clear_column_comment_cache_for_connection(&connection_a);
     }
 }
